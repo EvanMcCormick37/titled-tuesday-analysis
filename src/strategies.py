@@ -49,7 +49,7 @@ class TakeTradesParams(_Params):
     min_qty: int = Field(25, ge=1, le=1_000, title='Min quantity',
                          description='Thinner levels are skipped as likely decoys')
     max_qty: int = Field(200, ge=1, le=10_000, title='Max contracts per level')
-    best_per_event: bool = Field(True, title='Best per event',
+    best_per_event: bool = Field(False, title='Best per event',
                                  description='Only the highest-ROI trade per top-N category')
 
 

@@ -4,8 +4,8 @@
 Date is always resolved from `src.pipeline.next_tourn_date()`.
 
 In loop mode the script runs indefinitely:
-  - Each iteration fires the single highest-ROI trade per event category
-    (winner / top-3 / top-5 / top-8), then waits --interval minutes.
+  - Each iteration fires every qualifying trade (best price level per contract and side)
+    then waits --interval minutes.
   - If a sweep finds no qualifying trades it backs off for --fallback-wait hours
     before trying again.
   - The loop exits on KeyboardInterrupt (Ctrl-C) or when --budget is exhausted.
@@ -56,7 +56,7 @@ def _run_once(client: KalshiClient, args: argparse.Namespace, budget_remaining: 
         min_expected_return=args.min_expected_return,
         min_qty=args.min_qty,
         max_qty=args.max_qty,
-        best_per_event=True,
+        best_per_event=False,
         dry_run=not args.live,
         budget_remaining=budget_remaining,
     )

@@ -364,7 +364,8 @@ def _load_predictions(slug: str, adjusted: bool) -> pd.DataFrame:
 
 
 @api.get('/markets/{slug}/predictions')
-def predictions(slug: str, n: int = 1, adjusted: bool = True, limit: int = 30) -> dict:
+def predictions(slug: str, n: int = 1, adjusted: bool = True, limit: int = 30, offset: int = 0) -> dict:
+    """Players ranked by P(top N), `limit` rows (at most 200) starting at rank `offset`."""
     n_values = _market(slug).spec.prediction_ns
     if n not in n_values:
         raise HTTPException(status_code=422, detail=f'n must be one of {n_values}')
@@ -372,7 +373,9 @@ def predictions(slug: str, n: int = 1, adjusted: bool = True, limit: int = 30) -
     given = f'P_top{n}_given_play'
     if df.empty or given not in df.columns:
         return {'rows': [], 'pool_size': 0, 'tourn_date': None}
-    view = df.assign(p_top=df['p_participate'] * df[given]).nlargest(min(limit, 200), 'p_top')
+    ranked = df.assign(p_top=df['p_participate'] * df[given]).sort_values('p_top', ascending=False, kind='stable')
+    start = max(offset, 0)
+    view = ranked.iloc[start:start + max(min(limit, 200), 0)]
     rows = [{
         'player': r.player, 'p_participate': r.p_participate, 'p_given_play': getattr(r, 'p_given'),
         'p_top': r.p_top, 'yes_price': round(r.p_top * (2 / 3) * 100, 1),

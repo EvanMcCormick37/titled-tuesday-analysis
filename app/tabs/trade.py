@@ -200,7 +200,7 @@ def _render_take(gate_ok: bool, tourn_date: str) -> None:
     with cols[2]:
         max_qty = st.number_input('max_qty', 1, 10_000, 200, 10, key='take_max_qty')
     with cols[3]:
-        best_per_event = st.toggle('best per event', value=True, key='take_bpe',
+        best_per_event = st.toggle('best per event', value=False, key='take_bpe',
                                    help='Fire only the single highest-ROI trade per N-category.')
     budget = st.number_input('budget cap ($) — leave 0 for no cap', 0.0, 100_000.0, 0.0, 10.0,
                              key='take_budget')

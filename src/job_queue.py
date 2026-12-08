@@ -170,6 +170,8 @@ def init_schema() -> None:
     mm_store.init_schema()
     from .research import store as research_store
     research_store.init_schema()
+    from .roster import store as roster_store
+    roster_store.init_schema()
 
 
 # ── Writes: submission ───────────────────────────────────────────────────────

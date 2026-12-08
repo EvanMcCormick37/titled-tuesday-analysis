@@ -310,7 +310,7 @@ def plan_take_trades(
     min_roi: float = 1.1,
     min_qty: int = 10,
     max_qty: int = 200,
-    best_per_event: bool = True,
+    best_per_event: bool = False,
     sleep_read: float = 0.05,
     emit: Emit = noop_emit,
     spec: MarketSpec = TITLED_TUESDAY,
@@ -394,10 +394,16 @@ def compute_edges(
     sleep_read: float = 0.05,
     verbose: bool = False,
     spec: MarketSpec = TITLED_TUESDAY,
+    preds: pd.DataFrame | None = None,
+    name_map: dict[str, str] | None = None,
 ) -> tuple[pd.DataFrame, list[str]]:
     """Fetch live asks for `tourn_date` and enrich with model EV/ROI/Expected Return.
 
     Returns (df, unmatched_player_names).
+
+    `preds` (indexed by username, with `p_participate` and `P_top{n}_given_play`)
+    replaces `latest_model_predictions`, e.g. the roster-conditioned predictions
+    from `scripts/roster_snipe.py`; `name_map` replaces the Kalshi-name lookup.
 
     DataFrame columns (one row per ask level, kept rows have matched usernames
     and computable EV):
@@ -409,8 +415,9 @@ def compute_edges(
     """
     if verbose:
         print("Loading model predictions from DB...")
-    preds = _load_predictions(spec.slug)
-    name_map = market_player_to_username(preds.index, spec)
+    preds = _load_predictions(spec.slug) if preds is None else preds.copy()
+    if name_map is None:
+        name_map = market_player_to_username(preds.index, spec)
     for n in [1, 3, 5, 8, 10]:
         col_given = f"P_top{n}_given_play"
         if col_given in preds.columns:
@@ -527,7 +534,7 @@ def take_trades(
     min_qty: int = 10,
     max_qty: int = 200,
     sleep_read: float = 0.05,
-    best_per_event: bool = True,
+    best_per_event: bool = False,
     dry_run: bool = True,
     budget_remaining: float | None = None,
     min_expected_return: float = 0.0,

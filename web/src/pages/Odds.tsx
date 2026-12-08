@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { req } from '../api';
 import { useApp } from '../App';
 import { Empty, ErrorNote, Segmented } from '../components';
@@ -7,6 +7,9 @@ import { pct } from '../format';
 
 type Row = { player: string; p_participate: number; p_given_play: number; p_top: number; yes_price: number; no_price: number };
 type Data = { rows: Row[]; pool_size: number; tourn_date: string | null };
+
+const CHART_ROWS = 150;
+const PAGE_SIZE = 50;
 
 function Bar({ value, max, adv }: { value: number; max: number; adv?: number }) {
   return (
@@ -50,12 +53,27 @@ export default function Odds() {
   const [adjusted, setAdjusted] = useState<'adjusted' | 'raw'>('adjusted');
   const [view, setView] = useState<'chances' | 'prices' | 'table'>('chances');
 
+  const [page, setPage] = useState(0);
+  // A new position or source re-ranks the players, so go back to the first page.
+  useEffect(() => setPage(0), [market.slug, n, adjusted]);
+
+  const base = `/markets/${market.slug}/predictions?n=${n}&adjusted=${adjusted === 'adjusted'}`;
   const q = useQuery({
-    queryKey: ['predictions', market.slug, n, adjusted],
-    queryFn: () => req<Data>(`/markets/${market.slug}/predictions?n=${n}&adjusted=${adjusted === 'adjusted'}&limit=50`),
+    queryKey: ['predictions', market.slug, n, adjusted, 'chart'],
+    queryFn: () => req<Data>(`${base}&limit=${CHART_ROWS}`),
     placeholderData: keepPreviousData,
+    enabled: view !== 'table',
   });
+  const tq = useQuery({
+    queryKey: ['predictions', market.slug, n, adjusted, 'page', page],
+    queryFn: () => req<Data>(`${base}&limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}`),
+    placeholderData: keepPreviousData,
+    enabled: view === 'table',
+  });
+  const active = view === 'table' ? tq : q;
   const rows = q.data?.rows ?? [];
+  const tableRows = tq.data?.rows ?? [];
+  const pageCount = Math.max(1, Math.ceil((tq.data?.pool_size ?? 0) / PAGE_SIZE));
   const label = N_OPTIONS.find(([v]) => v === n)![1];
   const maxP = Math.max(0, ...rows.map((r) => r.p_top));
   const maxYes = Math.max(0, ...rows.map((r) => r.yes_price));
@@ -70,15 +88,15 @@ export default function Odds() {
           <Segmented label="View" value={view} options={[['chances', 'Chances'], ['prices', 'Fair prices'], ['table', 'Table']]} onChange={setView} />
         </div>
       </div>
-      {q.error && <ErrorNote error={q.error} />}
-      {q.data && <p className="muted">{q.data.pool_size.toLocaleString()} players{q.data.tourn_date ? ` · ${q.data.tourn_date.slice(0, 10)}` : ''}</p>}
-      {q.data && rows.length === 0 && <Empty>No predictions yet. Run the pipeline, then recompute.</Empty>}
+      {active.error && <ErrorNote error={active.error} />}
+      {active.data && <p className="muted">{active.data.pool_size.toLocaleString()} players{active.data.tourn_date ? ` · ${active.data.tourn_date.slice(0, 10)}` : ''}</p>}
+      {active.data && active.data.pool_size === 0 && <Empty>No predictions yet. Run the pipeline, then recompute.</Empty>}
 
       {view === 'chances' && rows.length > 0 && (
         <div className="stack">
           <AdvLegend />
-          <div className="chart" role="img" aria-label={`Chance of ${label} by player, colored by if-plays advantage. Exact values are in the Table view.`}>
-            {rows.slice(0, 30).map((r) => {
+          <div className="chart scroll" role="img" aria-label={`Chance of ${label} by player, colored by if-plays advantage. Exact values are in the Table view.`}>
+            {rows.map((r) => {
               const adv = advantage(r);
               return (
                 <div key={r.player} className="chart-row"
@@ -94,9 +112,9 @@ export default function Odds() {
       )}
 
       {view === 'prices' && rows.length > 0 && (
-        <div className="chart two">
+        <div className="chart two scroll">
           <div className="chart-row head"><span /><span>YES fair price</span><span /><span>NO fair price</span><span /></div>
-          {rows.slice(0, 30).map((r) => (
+          {rows.map((r) => (
             <div key={r.player} className="chart-row">
               <span className="chart-name">{r.player}</span>
               <Bar value={r.yes_price} max={maxYes} />
@@ -108,14 +126,15 @@ export default function Odds() {
         </div>
       )}
 
-      {view === 'table' && rows.length > 0 && (
+      {view === 'table' && tableRows.length > 0 && (
+        <div className="stack">
         <div className="table-wrap">
           <table>
-            <thead><tr><th>Player</th><th className="num">P(plays)</th><th className="num">P(top | plays)</th><th className="num">P(top)</th><th className="num">If-plays adv.</th><th className="num">YES ¢</th><th className="num">NO ¢</th></tr></thead>
+            <thead><tr><th className="num">#</th><th>Player</th><th className="num">P(plays)</th><th className="num">P(top | plays)</th><th className="num">P(top)</th><th className="num">If-plays adv.</th><th className="num">YES ¢</th><th className="num">NO ¢</th></tr></thead>
             <tbody>
-              {rows.map((r) => (
+              {tableRows.map((r, i) => (
                 <tr key={r.player}>
-                  <td>{r.player}</td><td className="num">{pct(r.p_participate, 2)}</td>
+                  <td className="num muted">{page * PAGE_SIZE + i + 1}</td><td>{r.player}</td><td className="num">{pct(r.p_participate, 2)}</td>
                   <td className="num">{pct(r.p_given_play, 2)}</td><td className="num">{pct(r.p_top, 2)}</td>
                   <td className="num">{Number.isFinite(advantage(r)) ? `${advantage(r).toFixed(2)}×` : '—'}</td>
                   <td className="num">{r.yes_price.toFixed(1)}</td><td className="num">{r.no_price.toFixed(1)}</td>
@@ -123,6 +142,16 @@ export default function Odds() {
               ))}
             </tbody>
           </table>
+        </div>
+        <div className="pager" aria-label="Table pages">
+          <button type="button" aria-label="First page" disabled={page === 0} onClick={() => setPage(0)}>«</button>
+          <button type="button" aria-label="Previous page" disabled={page === 0} onClick={() => setPage(page - 1)}>‹</button>
+          <span className="muted">
+            {page * PAGE_SIZE + 1}–{page * PAGE_SIZE + tableRows.length} of {(tq.data?.pool_size ?? 0).toLocaleString()}
+          </span>
+          <button type="button" aria-label="Next page" disabled={page >= pageCount - 1} onClick={() => setPage(page + 1)}>›</button>
+          <button type="button" aria-label="Last page" disabled={page >= pageCount - 1} onClick={() => setPage(pageCount - 1)}>»</button>
+        </div>
         </div>
       )}
     </section>

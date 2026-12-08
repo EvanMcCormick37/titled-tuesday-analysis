@@ -16,6 +16,19 @@ The market maker (`src/mm/`) and the attendance researcher (`src/research/`) hav
 - **`backtest_runs.py`**: backtest scoring; **`vip_players.py`**: the fixed cohort of traded players used to judge models.
 - **`bullet_brawl_ingest.py`**: Bullet Brawl standings ingestion and username capitalization (see `scripts/scraping/CLAUDE.md`).
 
+## Roster snipe (`roster/`, `scripts/roster_snipe.py`)
+
+Trades Titled Tuesday off the starting roster in the first minutes of the event. Run by hand from the laptop for now; making it automatic is in `docs/proposals/roster-snipe.md`.
+
+- **Roster:** round 1's pairing list from `/pub/tournament/{slug}/1` (`roster/chesscom.py`), polled with a cache-busting query parameter. Before the pairings exist it returns an empty list. Late joiners almost never finish top 8, so they're ignored.
+- **Model** (`roster/model.py`): the production score model with `p_play` = 1 for rostered pool players and 0 for everyone else. The pool is built before the start (~8 s); the simulation of ~400 players takes ~3 s. Rostered accounts outside the pool (< 5 appearances) are left out. A player's Kalshi name maps to their rostered account before any absent account of theirs. Results go to `roster_predictions` (`roster/store.py`).
+- **Orders** (`roster/snipe.py`, pure functions over `trading.compute_edges(preds=..., name_map=...)`), sent one at a time through `execute_plan`, in this order:
+  1. **Sells**: held contracts whose sale beats their roster fair value (ROI > 1.0 by default), highest ROI first. On Kalshi buying the opposite side closes a position, so a sell is a taker on the other side, capped at the contracts held.
+  2. **Buys**: fill-or-kill takers sweeping every ask level with ROI > `--min-roi`, up to 200 contracts per contract and side, dropped if the expected return is under `--min-expected-return` (default $1). Fired in descending ROI until the budget (cash, or `--budget`) is spent. Re-planned on fresh books after the sells. A missed fill-or-kill is re-planned on that contract's fresh book and sent once more.
+  3. **Rests**: NO bids 15¢ below fair NO, on rostered players only, expiring at the start + 10 min (11:10 ET), all placed regardless of cash (Kalshi cancels resting bids itself when the balance can no longer cover them). This replaces Fade NO bids.
+- No automatic cutoff: you decide whether to fire. Each further sweep re-plans sells and buys on fresh books; rests are placed once.
+- **Backfill:** `scripts/backfill_roster_predictions.py` fills `roster_predictions` for past Titled Tuesday and Freestyle Friday events that have rows in `historical_predictions` or `backtest`. Each date uses history before it only (`prepare_pool(spec, as_of=date)`), and its field is everyone in the standings, so it includes the few late joiners a live run would miss.
+
 ## Model settings (`ModelConfig` in `markets/base.py`)
 
 - `score_noise_sigma` (score points) sets a market's Gaussian smoothing in `run_raw` and `run_adjusted`. Titled Tuesday's is 0.01 (100 composite units, `SCORE_GAUSSIAN_KERNEL_SIGMA_NARROW`), which randomizes tiebreaks without moving anyone across a score bucket; Bullet Brawl's is 10, the winner of its sigma backtest; Freestyle Friday uses Titled Tuesday's 0.01. **Never set it to 0**: replayed results would keep their exact historical tiebreaks, so ties resolve deterministically. The `ModelConfig` default is 0.01 for that reason.

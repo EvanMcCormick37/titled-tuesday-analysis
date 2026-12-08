@@ -212,6 +212,8 @@ dialog::backdrop { background: rgb(0 0 0 / .45); }
 .chart { display: flex; flex-direction: column; gap: 2px; }
 .chart-row { display: grid; grid-template-columns: minmax(90px, 200px) minmax(0, 1fr) 62px; align-items: center; gap: 10px; padding: 2px 4px; border-radius: 4px; font-size: 13px; }
 .chart.two .chart-row { grid-template-columns: minmax(90px, 200px) minmax(0, 1fr) 62px minmax(0, 1fr) 62px; }
+.chart.scroll { max-height: min(70vh, 640px); overflow-y: auto; overscroll-behavior: contain; }
+.chart.scroll .chart-row.head { position: sticky; top: 0; z-index: 1; background: var(--surface); }
 .chart-row:hover { background: var(--surface-2); }
 .chart-row.head { font-size: 12px; font-weight: 600; color: var(--muted); }
 .chart-row.head:hover { background: none; }
@@ -226,6 +228,10 @@ dialog::backdrop { background: rgb(0 0 0 / .45); }
 .adv-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-size: 12px; color: var(--muted); }
 .adv-legend span { display: inline-flex; align-items: center; gap: 4px; }
 .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; }
+
+.pager { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 13px; }
+.pager button { min-width: 32px; }
+.pager span { min-width: 120px; text-align: center; }
 
 /* Login and toasts */
 .login { min-height: 100dvh; display: grid; place-items: center; padding: 16px; }

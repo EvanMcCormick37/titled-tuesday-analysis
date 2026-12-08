@@ -75,6 +75,11 @@ python scripts/place_fade_bids.py
 python scripts/take_trades.py       # optional --loop
 python scripts/cancel_bids.py
 
+# Roster snipe — Titled Tuesday, run by hand from the laptop ~10 min before the start (dry run unless --live)
+python scripts/roster_snipe.py --slug <chess.com event URL> --live
+python scripts/roster_snipe.py --roster-from <past event slug>   # rehearsal against a past roster
+python scripts/roster_probe.py --market titled_tuesday           # logs how fast chess.com shows the roster
+
 # Dashboard (local dev)
 python -m uvicorn api.main:app --reload     # React dashboard API (all markets)
 cd web && npm run dev                       # frontend, with the API on port 8000
@@ -99,6 +104,7 @@ Local dashboard: `DASHBOARD_PASSWORD` is required (login fails closed); set `TT_
 | Trade queue | `src/trade_plan.py`, `src/job_queue.py`, `src/job_runner.py`, `src/strategies.py` | Below |
 | Market maker | `src/mm/`, `scripts/market_maker.py` | `src/mm/CLAUDE.md` |
 | Attendance researcher | `src/research/` | `src/research/CLAUDE.md` |
+| Roster snipe | `src/roster/`, `scripts/roster_snipe.py` | `src/CLAUDE.md` ("Roster snipe"); automation plan in `docs/proposals/roster-snipe.md` |
 | Dashboard | `api/main.py` + `web/` | FastAPI + React for every registered market (market picker in the top bar); pages include Trade, Market maker, Edges, Portfolio, Odds, Attendance, Pipeline, Logs. Gated by `DASHBOARD_PASSWORD`. Legacy Streamlit: `app/dashboard.py` (Titled Tuesday only) |
 
 ### Weekly pipeline
@@ -165,7 +171,7 @@ Postgres on Railway (schema in `scripts/init_postgres_schema.py`); SQLite locall
 
 - **Results:** `titled_tuesday_standings` / `bullet_brawl_standings` / `freestyle_friday_standings` (per-player results; `date` is `TIMESTAMPTZ` on Postgres), `titled_tuesday_tournaments` (metadata), `player_information` (chess.com enrichment; `is_default=1` marks a player's canonical account).
 - **Other tournaments:** `other_events` / `other_event_rounds` / `other_event_participants` (past OTB tournaments from Lichess PGN dumps) and `attendance_conflicts` ((market, date, player_name, username) weeks with a broadcast-round conflict, rebuilt by `scripts/scraping/update_broadcasts.py` or `scripts/build_attendance_conflicts.py --market <slug>`; removed from the attendance denominator by `load_and_prepare()`).
-- **Predictions:** `latest_model_predictions_raw` (overwritten by each `run_raw`), `latest_model_predictions` (overwritten by each `run_adjusted`), `historical_predictions` (the last official prediction before each event, i.e. the one traded), `backtest` ((market, tourn_date, model, username) walk-forward output with `played` and `actual_rank`).
+- **Predictions:** `latest_model_predictions_raw` (overwritten by each `run_raw`), `latest_model_predictions` (overwritten by each `run_adjusted`), `roster_predictions` ((market, tourn_date, username) for every rostered player, from the starting roster, kept for every event; created by `job_queue.init_schema()`), `historical_predictions` (the last official prediction before each event, i.e. the one traded), `backtest` ((market, tourn_date, model, username) walk-forward output with `played` and `actual_rank`).
 - **Orchestration:**
   - `pipeline_runs`: one row per (market, tourn_date), UNIQUE, with `state`, `current_step`, `failed_step`, `error_kind`, `error_message`, `started_at`, `completed_at`. `state ∈ {running, adjustments_pending, completed, failed}`, `error_kind ∈ {listing_missing_slug, http_error, computation_error, unknown}`.
   - `job_runs`: every pipeline step (`pipeline_run_id`, `job_name`, status, `summary` JSON, `log_tail`).
