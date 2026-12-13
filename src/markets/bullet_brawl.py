@@ -2,12 +2,15 @@
 
 The score model uses Gaussian smoothing of 10 score points, the best performer in
 the walk-forward sigma comparison (`run_backtest.py --market bullet_brawl`). The
-bid expiry mirrors Titled Tuesday's: two hours before the start.
+bid expiry mirrors Titled Tuesday's: two hours before the start. Score history
+starts at the 2025-06-21 format break.
 """
 from __future__ import annotations
 
 from .. import config
 from .base import MarketSpec, ModelConfig
+
+BULLET_BRAWL_FORMAT_BREAK = '2025-06-21'
 
 BULLET_BRAWL = MarketSpec(
     slug='bullet_brawl',
@@ -26,7 +29,11 @@ BULLET_BRAWL = MarketSpec(
     event_slug_pattern=r'bullet-brawl-[a-z]+-\d{2}-\d{4}-\d{5,}',
     model=ModelConfig(
         standings_table='bullet_brawl_standings',
-        data_cutoff=config.DATA_CUTOFF,
+        # The 2025-06-21 format break (prize pool $2,500 -> $1,000): winning scores fell
+        # from ~250 to ~165, so older scores would give rivals tails the current format
+        # can't produce.
+        data_cutoff=BULLET_BRAWL_FORMAT_BREAK,
+        min_appearances=1,             # anyone who has played since the break enters the pool
         skill_decay=config.SKILL_DECAY,
         participation_decay=config.PARTICIPATION_DECAY,
         min_participation_rate=config.MIN_PARTICIPATION_RATE,

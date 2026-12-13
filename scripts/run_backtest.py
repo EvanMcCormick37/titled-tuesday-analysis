@@ -65,7 +65,7 @@ from src.simulation import (
 
 N_VALUES           = [1, 3, 5, 8, 10]
 BASE_SEED          = 42
-MIN_APP            = 5
+MIN_APP: int | None = None   # --min-app; None uses each model's ModelConfig.min_appearances
 
 
 @dataclass(frozen=True)
@@ -113,12 +113,19 @@ PROFILES = {
     ),
     BULLET_BRAWL.slug: BacktestProfile(
         spec=BULLET_BRAWL,
-        start='2024-01-06',      # leaves all of 2023 as starting history
+        start='2025-08-02',      # six events after the 2025-06-21 format break, where history starts
         attendance_start=None,
         noise_sigma={
             'score':           0.0,
             'score_smooth_3':  3 * SCORE_COMPOSITE_SCALE,
             'score_smooth_10': 10 * SCORE_COMPOSITE_SCALE,
+            'score_smooth_10_prior0': 10 * SCORE_COMPOSITE_SCALE,
+            'score_smooth_10_prior3': 10 * SCORE_COMPOSITE_SCALE,
+        },
+        # skill_prior_events pulls players with little post-break history toward the field
+        overrides={
+            'score_smooth_10_prior0': {'skill_prior_events': 0.0},
+            'score_smooth_10_prior3': {'skill_prior_events': 3.0},
         },
     ),
     FREESTYLE_FRIDAY.slug: BacktestProfile(
@@ -158,12 +165,12 @@ def _ensure_table(conn: sqlite3.Connection) -> None:
 
 def _run_one_model(
     kind: str, df, p_participate, app_counts,
-    n_sims: int, seed: int, noise_sigma: float, prior_events: float = 0.0,
+    n_sims: int, seed: int, noise_sigma: float, prior_events: float = 0.0, min_app: int = 5,
 ) -> pd.DataFrame:
     if kind == 'perf':
-        pool = build_player_pool_perf(df, p_participate, app_counts, min_appearances=MIN_APP)
+        pool = build_player_pool_perf(df, p_participate, app_counts, min_appearances=min_app)
     else:
-        pool = build_player_pool_score(df, p_participate, app_counts, min_appearances=MIN_APP,
+        pool = build_player_pool_score(df, p_participate, app_counts, min_appearances=min_app,
                                        prior_events=prior_events)
 
     players, p_play, hist_signals, hist_wts = pool
@@ -238,7 +245,7 @@ def run_backtest(
     model_config = profile.spec.model
     settings = {
         'start_date': start_date, 'attendance_start': attendance_start, 'n_sims': n_sims,
-        'base_seed': base_seed, 'sample': sample, 'n_values': N_VALUES, 'min_appearances': MIN_APP,
+        'base_seed': base_seed, 'sample': sample, 'n_values': N_VALUES, 'min_appearances': MIN_APP if MIN_APP is not None else model_config.min_appearances,
         'noise_sigma': {m: profile.noise_sigma[m] for m in models},
         'skill_decay': model_config.skill_decay,
         'participation_decay': model_config.participation_decay,
@@ -318,6 +325,7 @@ def _run_events(run_id, store, profile, start_date, n_sims, base_seed, sample, a
                 n_sims=n_sims, seed=base_seed + i * 10 + j,
                 noise_sigma=profile.noise_sigma[model],
                 prior_events=m.skill_prior_events,
+                min_app=MIN_APP if MIN_APP is not None else m.min_appearances,
             )
             if results.empty:
                 print(f'  SKIP {model}: pool too small')
@@ -346,8 +354,8 @@ if __name__ == '__main__':
     parser.add_argument('--sims',             type=int, default=N_SIMS)
     parser.add_argument('--sample',           type=int, default=None)
     parser.add_argument('--models',           nargs='+', help="which model variants to run (default: all for the market)")
-    parser.add_argument('--min-app',          type=int, default=MIN_APP,
-                        help='appearances a player needs to enter the pool (default %(default)s)')
+    parser.add_argument('--min-app',          type=int, default=None,
+                        help="appearances a player needs to enter the pool (default: the market's setting)")
     parser.add_argument('--notes', help='what this run is testing; shown in the run list')
     args = parser.parse_args()
     MIN_APP = args.min_app      # read by _run_one_model and recorded in the run's settings

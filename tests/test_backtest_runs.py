@@ -166,7 +166,8 @@ def _backtest_module():
 
 def test_bullet_brawl_backtest_sigmas_are_in_score_points():
     profile = _backtest_module().PROFILES['bullet_brawl']
-    assert profile.noise_sigma == {'score': 0.0, 'score_smooth_3': 30_000.0, 'score_smooth_10': 100_000.0}
+    assert profile.noise_sigma == {'score': 0.0, 'score_smooth_3': 30_000.0, 'score_smooth_10': 100_000.0,
+                                   'score_smooth_10_prior0': 100_000.0, 'score_smooth_10_prior3': 100_000.0}
 
 
 def test_actuals_leave_out_registered_players_who_never_played():

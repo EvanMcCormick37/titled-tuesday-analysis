@@ -23,6 +23,8 @@ class ModelConfig:
     # Gaussian noise on each sampled score, in score points (x SCORE_COMPOSITE_SCALE in the MC)
     score_noise_sigma: float = 0.01
     played_filter: str | None = None   # SQL condition for a standings row that counts as attending
+    # Events since data_cutoff a player needs to enter the simulation pool (1 = no gate)
+    min_appearances: int = 5
     # 'ewma' (decayed attendance rate) or 'two_part' (src/attendance_model.py: a
     # walk-forward logistic model of the choice to play, fitted on conflict-free weeks)
     attendance_model: str = 'ewma'

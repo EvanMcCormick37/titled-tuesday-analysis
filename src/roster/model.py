@@ -46,7 +46,8 @@ def prepare_pool(spec: MarketSpec, as_of: str | None = None) -> Pool:
     """
     df, p_raw, app_counts = load_and_prepare(spec=spec, as_of=as_of)
     players, _, hist, wts = build_player_pool_score(
-        df, p_raw, app_counts, min_appearances=5, prior_events=spec.model.skill_prior_events)
+        df, p_raw, app_counts, min_appearances=spec.model.min_appearances,
+        prior_events=spec.model.skill_prior_events)
     return Pool(spec, players, hist, wts)
 
 
