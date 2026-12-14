@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""tt-mm service: the reactive two-tier market maker for every registered market.
+"""tt-mm service: the reactive market maker for every registered market (one Kelly-sized bid per contract and side).
 
 Shadow mode by default: it subscribes to live books and computes every quote,
 but sends nothing. Environment:
 
     MM_LIVE=1          send orders (otherwise shadow)
-    MM_SCOUTS=0        anchors only (scouts also have a per-market switch on the dashboard)
+    MM_SCOUTS=0        bids rest at the floor price and never follow the book (also a per-market switch)
     MM_MARKETS=a,b     limit to these market slugs (default: all registered)
     MM_JOURNAL_DIR     where the JSONL journal goes (default data/mm_journal)
 
@@ -32,7 +32,7 @@ from src.strategies import MARKETS
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
-    live, scouts = from_env_flags()
+    live, follow_book = from_env_flags()
     wanted = [s for s in os.environ.get('MM_MARKETS', '').split(',') if s]
     specs = [m.spec for slug, m in MARKETS.items() if not wanted or slug in wanted]
     client = KalshiClient.from_env()
@@ -45,10 +45,10 @@ def main() -> None:
         logging.warning('could not read account limits (%s); assuming Basic tier', e)
 
     engine = Engine(specs, client, LiveGateway(client) if live else ShadowGateway(),
-                    ws_factory=lambda: KalshiWS(client), scouts=scouts, journal=Journal(),
+                    ws_factory=lambda: KalshiWS(client), follow_book=follow_book, journal=Journal(),
                     write_budget=budget)
-    logging.info('tt-mm starting: %s, scouts %s, markets %s, write budget %s',
-                 'LIVE' if live else 'SHADOW', 'on' if scouts else 'off',
+    logging.info('tt-mm starting: %s, follow book %s, markets %s, write budget %s',
+                 'LIVE' if live else 'SHADOW', 'on' if follow_book else 'off',
                  [s.slug for s in specs], budget)
 
     async def _run() -> None:

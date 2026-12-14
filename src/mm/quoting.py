@@ -1,13 +1,20 @@
-"""Two-tier quoting: a pure function of book, fair value and parameters.
+"""Bid pricing: a pure function of book, fair value and parameters.
 
 Every quote is a bid on one side of a contract (YES or NO), priced in that
 side's own cents, so the logic is identical for both sides. A YES "offer" at p
 is simply a NO bid at 100 − p, handled by quoting the NO side with fair 1 − FV.
 
-    anchor  = today's place_bids price: max(fair / markup, fair − max_discount)
-    scout   = one tick above the best *competing* bid, capped at fair − buffer
-    sizes   = scout tapers linearly from AV at the anchor to 0 at fair;
-              anchor gets what is left, so scout + anchor ≤ AV per side
+One resting bid per (ticker, side):
+
+    floor   = max(fair / markup, fair − max_discount)       (the old place_bids price)
+    ceiling = fair − buffer
+    price   = one tick above the best *competing* bid, capped at the ceiling,
+              never below the floor; the floor itself on an empty or stale book
+
+and always one tick inside the cross (post_only).
+
+    N = max_size at the floor, scaling linearly down to min_size at the ceiling
+        (`offer_size`); `risk.size_bids` offers min(N, Kelly cap − position)
 """
 from __future__ import annotations
 
@@ -25,10 +32,22 @@ class Quote:
 
 
 @dataclass(frozen=True)
-class SideQuote:
-    anchor: Quote | None
-    scout: Quote | None
+class BidPrice:
+    price: int | None
     note: str = ''
+    floor: int | None = None
+    ceiling: int | None = None
+
+
+def offer_size(price: int, floor: int, ceiling: int, p: MMParams) -> int:
+    """N: max_size at the floor, min_size at the ceiling, linear in between.
+    A bid at or below the floor (or a ceiling at or under the floor) gets max_size."""
+    span = ceiling - floor
+    if span <= 0 or price <= floor:
+        return p.max_size
+    if price >= ceiling:
+        return p.min_size
+    return math.floor(p.max_size - (p.max_size - p.min_size) * (price - floor) / span + 1e-9)
 
 
 def side_fair(fair_yes: float, side: str, yes_factor: float = 1.0, no_factor: float = 1.0) -> float:
@@ -63,7 +82,7 @@ def exit_quote(book: Book, side: str, fair: float, position: float, p: MMParams)
     return Quote(price, size) if price >= 1 else None
 
 
-def anchor_price(fair: float, p: MMParams, markup: float | None = None) -> int | None:
+def floor_price(fair: float, p: MMParams, markup: float | None = None) -> int | None:
     """kalshi_core.bid_cents's rule, computed in cents with a float guard
     (bid_cents(0.70, 1.5, 15) floors 54.999… to 54)."""
     if fair <= 0:
@@ -73,15 +92,7 @@ def anchor_price(fair: float, p: MMParams, markup: float | None = None) -> int |
     return c if 1 <= c <= 99 else None
 
 
-def scout_volume(fair_c: float, scout_c: int, anchor_c: int, p: MMParams) -> int:
-    span = fair_c - anchor_c
-    if span <= 0:
-        return p.anchor_volume
-    vol = math.floor(p.anchor_volume * (fair_c - scout_c) / span)
-    return max(p.min_scout, min(vol, p.anchor_volume))
-
-
-def quote_side(
+def bid_price(
     book: Book,
     side: str,
     fair: float,
@@ -90,39 +101,35 @@ def quote_side(
     *,
     markup: float | None = None,
     war_mode: bool = False,
-    scouts: bool = True,
-) -> SideQuote:
-    fair_c = fair * 100
-    cross = book.cross_price(side)
+    follow: bool = True,
+) -> BidPrice:
+    floor = floor_price(fair, p, markup)
+    if floor is None:
+        return BidPrice(None, 'fair maps to no valid bid')
+    ceiling = min(math.floor(fair * 100 - p.buffer_c + 1e-9), p.max_price_c)
 
-    anchor_c = anchor_price(fair, p, markup)
-    if anchor_c is None:
-        return SideQuote(None, None, 'fair maps to no valid bid')
-    if cross is not None and anchor_c >= cross:
-        anchor_c = cross - 1                      # never cross (post_only would reject)
-    anchor_c = min(anchor_c, p.max_price_c)
-    if anchor_c < p.min_price_c:
-        return SideQuote(None, None, 'anchor below min price')
-
-    scout: Quote | None = None
-    note = ''
-    if scouts and p.scouts_enabled and not book.stale:
-        ceiling = math.floor(fair_c - p.buffer_c + 1e-9)
-        if cross is not None:
-            ceiling = min(ceiling, cross - 1)
-        ceiling = min(ceiling, p.max_price_c)
+    price, note = floor, 'floor'
+    if not (follow and p.follow_book):
+        note = 'floor (not following the book)'
+    elif book.stale:
+        note = 'floor (stale book)'
+    elif war_mode:
+        price, note = ceiling, 'price war: resting at ceiling'
+    else:
         best = book.best_bid_ex_own(side, own)
-        target = None
-        if best is not None and best >= anchor_c:
-            if war_mode:
-                target, note = ceiling, 'price war: resting at buffer edge'
-            elif best + 1 <= ceiling:
-                target, note = best + 1, f'improve {best}¢'
-            else:
-                target, note = ceiling, f'competitor {best}¢ inside buffer'
-        if target is not None and target > anchor_c:
-            scout = Quote(target, scout_volume(fair_c, target, anchor_c, p))
+        if best is None:
+            note = 'floor (no competing bid)'
+        elif best + 1 <= ceiling:
+            price, note = best + 1, f'improve {best}¢'
+        else:
+            price, note = ceiling, f'competitor {best}¢ inside buffer'
+    if price < floor:
+        price, note = floor, f'{note}; held at floor'
 
-    anchor_size = p.anchor_volume - (scout.size if scout else 0)
-    anchor = Quote(anchor_c, anchor_size) if anchor_size > 0 else None
-    return SideQuote(anchor, scout, note)
+    cross = book.cross_price(side)
+    if cross is not None and price >= cross:
+        price = cross - 1                          # never cross (post_only would reject)
+    price = min(price, p.max_price_c)
+    if price < p.min_price_c:
+        return BidPrice(None, 'below min price')
+    return BidPrice(price, note, floor, ceiling)

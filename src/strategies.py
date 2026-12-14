@@ -130,7 +130,7 @@ def _standard_strategies(spec: MarketSpec) -> dict[str, Strategy]:
     return {s.name: s for s in (
         Strategy(
             'place_bids', 'Place bids',
-            'Legacy, superseded by the market maker anchors. Resting bids on every market at '
+            'Legacy, superseded by the market maker. Resting bids on every market at '
             f'max(fair / markup, fair − max discount), expiring {_clock_label(spec.bid_expiry_hour)}.',
             PlaceBidsParams,
             lambda client, d, p, emit: trading.plan_place_bids(client, d, emit=emit, spec=spec, **p),
@@ -306,7 +306,7 @@ def submit(
         from .mm.store import is_quoting_live
         if is_quoting_live(market):
             raise SubmissionError('The market maker is live on this market and already quotes '
-                                  'anchors; pause it first to place bids by hand')
+                                  'bids; pause it first to place bids by hand')
 
     if run_at is not None and run_at.tzinfo is None:
         raise SubmissionError('run_at must include a timezone')

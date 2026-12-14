@@ -39,7 +39,7 @@ Services + one Postgres plugin, all sharing the single `Dockerfile` at the repo 
 | `tt-api` | `/bin/sh -c "exec python -m uvicorn api.main:app --host 0.0.0.0 --port $PORT"` | Primary dashboard: FastAPI + built React app (`web/`), every registered market. Healthcheck `/api/me` |
 | `tt-app` | `python -m streamlit run app/dashboard.py --server.port=$PORT --server.address=0.0.0.0` | Legacy Streamlit dashboard, Titled Tuesday only |
 | `tt-worker` | `python scripts/trade_worker.py` | Runs the trade queue, recomputes, pipeline retries, attendance research, live Kalshi snapshots, and the market-maker watchdog. Run exactly one replica; restart policy ON_FAILURE |
-| `tt-market-maker` | `python scripts/market_maker.py` | Reactive two-tier market maker for every registered market (`src/mm/CLAUDE.md`). Shadow unless `MM_LIVE=1`. Run exactly one replica; restart policy ON_FAILURE. The code calls it `tt-mm`; tt-worker finds it by its DB heartbeat, so the service name doesn't matter |
+| `tt-market-maker` | `python scripts/market_maker.py` | Reactive market maker for every registered market: one bid per contract and side, sized by price and capped by Kelly (`src/mm/CLAUDE.md`). Shadow unless `MM_LIVE=1`. Run exactly one replica; restart policy ON_FAILURE. The code calls it `tt-mm`; tt-worker finds it by its DB heartbeat, so the service name doesn't matter |
 
 **Important Railway gotcha:** Cron expressions are evaluated in UTC regardless of the `TZ` env var. Use numeric day-of-week (`0` = Sunday, `2` = Tuesday, `6` = Saturday), not the `TUE` alias. `TZ=America/New_York` only affects the container's clock inside Python (which matters for `MarketSpec.most_recent_event()`, the date each pipeline run is for).
 
@@ -47,7 +47,7 @@ Env vars (set in Railway UI, per service unless noted):
 - **Shared:** `DATABASE_URL` (always the reference `${{Postgres.DATABASE_URL}}`, never a pasted URL: a copied public URL goes stale when the password changes, which crashed tt-worker and tt-cron in 2026-11), `KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY_B64` (base64 of `~/.kalshi/trading-key.txt`), `KALSHI_ENV=prod`, `TZ=America/New_York`, `GH_TOKEN` (PAT for installing private `kalshi-core`)
 - **tt-api and tt-app:** `DASHBOARD_PASSWORD`
 - **tt-worker only:** `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=30`
-- **tt-market-maker only:** `MM_LIVE=1` to send orders (otherwise shadow), optional `MM_SCOUTS=0` (anchors only), `MM_MARKETS` (comma-separated slugs), `MM_JOURNAL_DIR` (default `data/mm_journal`; mount a volume there to keep journals across deploys). Needs a kalshi-core build that includes `KalshiWS`, so push kalshi-core `main` before deploying
+- **tt-market-maker only:** `MM_LIVE=1` to send orders (otherwise shadow), optional `MM_SCOUTS=0` (bids rest at the floor price, never follow the book), `MM_MARKETS` (comma-separated slugs), `MM_JOURNAL_DIR` (default `data/mm_journal`; mount a volume there to keep journals across deploys). Needs a kalshi-core build that includes `KalshiWS`, so push kalshi-core `main` before deploying
 
 **Schema changes are not applied on deploy.** Before deploying code that needs new columns or tables, run the migration against Railway, e.g. `railway ssh` into tt-worker and run `python scripts/migrate_multi_market.py` (it uses the internal `DATABASE_URL`), or from your machine with `DATABASE_URL='<public URL>' python scripts/...` set for that one command. Only the tables created by `job_queue.init_schema()` (queue, `mm_*`, `research_*`) are created automatically, by tt-api and tt-worker at startup.
 

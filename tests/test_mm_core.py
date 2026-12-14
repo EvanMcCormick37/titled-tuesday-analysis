@@ -1,17 +1,17 @@
-"""Market maker: book, quoting, risk and order-manager units. No DB, no network."""
+"""Market maker: book, pricing, Kelly sizing and order-manager units. No DB, no network."""
 from __future__ import annotations
 
 import pytest
 
-from src.mm import risk
+from src.mm import kelly, risk
 from src.mm.book import Book
 from src.mm.config import MMParams, is_mm_order
 from src.mm.gateway import LiveGateway, book_side, cancel_in_chunks, yes_price
-from src.mm.oms import ANCHOR, EXIT, OMS, RESTING, SCOUT, UNKNOWN, TokenBucket
-from src.mm.quoting import Quote, exit_quote, quote_side, scout_volume, side_fair
+from src.mm.oms import BID, EXIT, OMS, RESTING, UNKNOWN, TokenBucket
+from src.mm.quoting import Quote, bid_price, exit_quote, offer_size, side_fair
 
 T = 'KXTITLEDTUESDAY-26NOV17-AAA'
-P = MMParams()          # markup 1.5, max_discount 15, AV 200, buffer 2
+P = MMParams(buffer_c=2)          # markup 1.5, max_discount 15; buffer pinned at 2 (default 6)
 
 
 def book(yes=(), no=()):
@@ -41,77 +41,73 @@ def test_book_snapshot_delta_and_ex_own():
     assert b.best_bid_ex_own('yes', {27: 30}) == 27       # someone else also rests at 27¢
 
 
-# ── Quoting ──────────────────────────────────────────────────────────────────
+# ── Quoting: one bid, one tick above the best competing bid, floor ≤ price ≤ ceiling ──
 
-def test_scout_improves_one_tick_and_sizes_linearly():
-    # fair 0.30 → anchor max(20, 15) = 20¢; competitor at 22¢ → scout 23¢.
-    sq = quote_side(book(yes=[(22, 50), (10, 5)]), 'yes', 0.30, {}, P)
-    assert sq.scout == Quote(23, 140)                      # 200 × (30 − 23) / (30 − 20)
-    assert sq.anchor == Quote(20, 60)                      # scout + anchor = AV
+def bp(b, side='yes', fair=0.30, own=None, p=P, **kw):
+    return bid_price(b, side, fair, own or {}, p, **kw)
 
 
-def test_scout_rests_at_buffer_edge_when_competitor_is_inside():
-    # fair 30¢, buffer 2 → ceiling 28¢; a competitor at 29¢ is inside the buffer.
-    sq = quote_side(book(yes=[(29, 50)]), 'yes', 0.30, {}, P)
-    assert sq.scout == Quote(28, 40) and 'inside buffer' in sq.note    # 200 × (30 − 28) / (30 − 20)
-    sq = quote_side(book(yes=[(29, 50)]), 'yes', 0.30, {}, MMParams(buffer_c=1))
-    assert sq.scout == Quote(29, 20)
+def test_bid_improves_one_tick():
+    # fair 0.30 → floor max(20, 15) = 20¢, ceiling 28¢; competitor at 22¢ → bid 23¢.
+    assert bp(book(yes=[(22, 50), (10, 5)])).price == 23
 
 
-def test_default_buffer_suppresses_scouts_only_on_the_cheapest_contracts():
-    # Anchor = fair / 1.5 below 45¢ fair, so the ceiling (fair − buffer) only clears
-    # the anchor above 3 × buffer: 6¢ with the default 2¢ buffer.
-    assert P.buffer_c == 2
-    sq = quote_side(book(yes=[(5, 50)]), 'yes', 0.06, {}, P)              # anchor 4¢, ceiling 4¢
-    assert sq.scout is None and sq.anchor == Quote(4, 200)
-    assert quote_side(book(yes=[(9, 50)]), 'yes', 0.12, {}, P).scout == Quote(10, 100)   # anchor 8¢, ceiling 10¢
-    assert quote_side(book(yes=[(9, 50)]), 'yes', 0.12, {}, MMParams(buffer_c=5)).scout is None
+def test_bid_rests_at_ceiling_when_competitor_is_inside_buffer():
+    r = bp(book(yes=[(29, 50)]))
+    assert r.price == 28 and 'inside buffer' in r.note
+    assert bp(book(yes=[(29, 50)]), p=MMParams(buffer_c=1)).price == 29
 
 
-def test_no_scout_when_anchor_already_best_or_book_empty():
-    assert quote_side(book(yes=[(15, 50)]), 'yes', 0.30, {}, P).scout is None
-    sq = quote_side(book(), 'yes', 0.30, {}, P)
-    assert sq.scout is None and sq.anchor == Quote(20, 200)
+def test_bid_never_goes_below_the_floor():
+    # Empty book, or every competitor below the floor: rest at the floor (the old anchor price).
+    assert bp(book()).price == 20
+    r = bp(book(yes=[(15, 50)]))
+    assert r.price == 20 and 'held at floor' in r.note
+    # Cheap contracts: the floor wins over a ceiling below it (fair 3¢: floor 2¢, ceiling 1¢).
+    assert bp(book(yes=[(5, 50)]), fair=0.03).price == 2
+    assert bp(book(yes=[(5, 50)]), fair=0.06).price == 4                 # floor 4¢ = ceiling 4¢
 
 
-def test_scout_never_counts_own_order_as_competitor():
-    # Our scout rests at 23¢; the best *other* bid is 21¢ → scout steps down to 22¢.
-    sq = quote_side(book(yes=[(23, 140), (21, 10)]), 'yes', 0.30, {23: 140}, P)
-    assert sq.scout.price == 22
+def test_bid_never_counts_own_order_as_competitor():
+    # Our bid rests at 23¢; the best *other* bid is 21¢ → step down to 22¢.
+    assert bp(book(yes=[(23, 140), (21, 10)]), own={23: 140}).price == 22
 
 
-def test_never_crosses_the_book():
-    # A NO bid at 75¢ means YES can be bought at 25¢: the scout must stay below it.
-    sq = quote_side(book(yes=[(24, 5)], no=[(75, 5)]), 'yes', 0.30, {}, P)
-    assert sq.scout.price == 24
-    # Anchor pulls back too if the opposite side has come down to it.
-    sq = quote_side(book(no=[(81, 5)]), 'yes', 0.30, {}, P)
-    assert sq.anchor.price == 18
+def test_bid_never_crosses_the_book():
+    # A NO bid at 75¢ means YES can be bought at 25¢: the bid must stay below it.
+    assert bp(book(yes=[(24, 5)], no=[(75, 5)])).price == 24
+    # Even below the floor if the opposite side has come down that far.
+    assert bp(book(no=[(81, 5)])).price == 18
 
 
 def test_no_side_is_symmetric():
-    # fair YES 0.30 → fair NO 0.70 → anchor max(46.7, 55) = 55¢.
-    sq = quote_side(book(no=[(60, 10)]), 'no', side_fair(0.30, 'no'), {}, P)
-    assert sq.anchor.price == 55 and sq.scout.price == 61
+    # fair YES 0.30 → fair NO 0.70 → floor max(46.7, 55) = 55¢, ceiling 68¢.
+    assert bp(book(no=[(60, 10)]), side='no', fair=side_fair(0.30, 'no')).price == 61
 
 
-def test_war_mode_rests_at_edge_and_stale_book_drops_scouts():
-    assert quote_side(book(yes=[(22, 5)]), 'yes', 0.30, {}, P, war_mode=True).scout.price == 28
+def test_war_mode_rests_at_ceiling_and_stale_book_falls_back_to_floor():
+    assert bp(book(yes=[(22, 5)]), war_mode=True).price == 28
     b = book(yes=[(22, 5)])
     b.stale = True
-    sq = quote_side(b, 'yes', 0.30, {}, P)
-    assert sq.scout is None and sq.anchor == Quote(20, 200)
+    assert bp(b).price == 20
 
 
-def test_scouts_disabled_and_reposted_markup():
-    assert quote_side(book(yes=[(22, 5)]), 'yes', 0.30, {}, P, scouts=False).scout is None
-    assert quote_side(book(), 'yes', 0.30, {}, P, markup=1.2).anchor.price == 25
+def test_not_following_the_book_and_reposted_markup():
+    assert bp(book(yes=[(22, 5)]), follow=False).price == 20
+    assert bp(book(yes=[(22, 5)]), p=MMParams(follow_book=False)).price == 20
+    assert bp(book(), markup=1.2).price == 25
 
 
 def test_side_fair_applies_player_factors():
     assert side_fair(0.30, 'yes', yes_factor=0.67) == pytest.approx(0.201)
     assert side_fair(0.30, 'no', no_factor=0.67) == pytest.approx(0.469)
-    assert scout_volume(30.0, 29, 20, P) == 20 and scout_volume(30.0, 21, 20, P) == 180
+
+
+def test_retired_params_are_dropped():
+    p = MMParams(anchor_volume=200, max_position=400, scouts_enabled=False, kelly_enabled=True, buffer_c=3)
+    assert p.buffer_c == 3 and not hasattr(p, 'anchor_volume')
+    with pytest.raises(ValueError):
+        MMParams(not_a_param=1)
 
 
 def test_exit_sells_the_position_at_fair():
@@ -128,7 +124,7 @@ def test_exit_sells_the_position_at_fair():
     assert exit_quote(book(yes=[(35, 10)]), 'no', 0.70, 5, P) == Quote(64, 5)
 
 
-def test_exit_counts_as_own_for_the_scout():
+def test_exit_counts_as_own_for_the_bid():
     m = OMS(TokenBucket(1e9, 1e9), real=True)
     m.set_target((T, 'no', EXIT), Quote(70, 20))
     (a,) = m.next_actions()
@@ -137,23 +133,90 @@ def test_exit_counts_as_own_for_the_scout():
     assert m.own_levels(T, 'no') == {70: 20}
 
 
-# ── Risk ─────────────────────────────────────────────────────────────────────
+# ── Kelly sizing ─────────────────────────────────────────────────────────────
 
-def test_risk_position_trims_scout_before_anchor():
-    p = MMParams(max_position=100)
-    targets = {(T, 'yes', ANCHOR): Quote(20, 60), (T, 'yes', SCOUT): Quote(23, 140),
-               (T, 'no', ANCHOR): Quote(55, 200), (T, 'no', SCOUT): None}
-    out = risk.check(targets, {T: 50.0}, {T: 'a'}, p)
-    assert out[(T, 'yes', ANCHOR)] == Quote(20, 50) and out[(T, 'yes', SCOUT)] is None
-    assert out[(T, 'no', ANCHOR)] == Quote(55, 150)         # long YES 50 → NO room 150
+def test_kelly_cap_is_the_log_wealth_optimum():
+    """With k = 1, holding max_contracts maximises expected log wealth, whatever is
+    already held: the cap depends on the next contract's price, not the average cost."""
+    import math
+    q, price_c, cash, held = 0.70, 55, 1_000.0, 120
+    c = kelly.eff_price(price_c)
+    bankroll = cash + held * c
+
+    def elog(total):
+        n = total - held
+        after = cash - n * c
+        return q * math.log(after + total) + (1 - q) * math.log(after)
+
+    best = max(range(held, 1_500), key=elog)
+    assert kelly.max_contracts(q, price_c, bankroll, 1.0) == pytest.approx(best, abs=1)
+    assert kelly.max_contracts(q, 70, bankroll, 1.0) == 0          # no edge after the fee
+    assert kelly.max_contracts(q, 40, bankroll, 1.0) > kelly.max_contracts(q, 55, bankroll, 1.0)
 
 
-def test_risk_player_notional_scales_ladder():
-    p = MMParams(max_player_notional=50)
-    t2 = T.replace('AAA', 'AAB')
-    targets = {(T, 'yes', ANCHOR): Quote(50, 100), (t2, 'yes', ANCHOR): Quote(50, 100)}
-    out = risk.check(targets, {}, {T: 'a', t2: 'a'}, p)
-    assert sum(q.price * q.size / 100 for q in out.values()) <= 50
+def _k(bankroll=1_000.0, fair=None, cost=None, ladder=False, fraction=0.5):
+    return kelly.KellyInputs(bankroll, fraction, fair or {}, cost or {}, ladder)
+
+
+def test_bid_size_is_the_kelly_cap_minus_the_position():
+    k = _k(fair={(T, 'no'): 0.70})
+    cap = int(kelly.max_contracts(0.70, 55, 1_000, 0.5))
+    prices = {(T, 'no', BID): 55}
+    assert risk.size_bids(prices, {}, {T: 'a'}, k)[(T, 'no', BID)] == Quote(55, cap)
+    assert risk.size_bids(prices, {T: -100.0}, {T: 'a'}, k)[(T, 'no', BID)].size == cap - 100
+    assert risk.size_bids(prices, {T: -cap}, {T: 'a'}, k)[(T, 'no', BID)] is None
+    assert risk.size_bids(prices, {T: 30.0}, {T: 'a'}, k)[(T, 'no', BID)].size == cap + 30   # closes YES first
+    # Higher price, smaller cap: the bid shrinks as it climbs toward fair.
+    assert risk.size_bids({(T, 'no', BID): 66}, {}, {T: 'a'}, k)[(T, 'no', BID)].size < cap
+    assert risk.size_bids(prices, {}, {T: 'a'}, _k(bankroll=0.0, fair={(T, 'no'): 0.70})) \
+        == {(T, 'no', BID): None}
+    assert risk.size_bids({(T, 'no', BID): None}, {}, {T: 'a'}, k) == {(T, 'no', BID): None}
+
+
+def test_offer_scales_from_max_at_floor_to_min_at_ceiling():
+    p = MMParams()                                   # 200 at the floor, 50 at the ceiling, buffer 6
+    assert (p.max_size, p.min_size, p.buffer_c) == (200, 50, 6)
+    # NO fair 0.70: floor 55¢, ceiling 64¢.
+    r = bid_price(book(no=[(59, 10)]), 'no', 0.70, {}, p)
+    assert (r.price, r.floor, r.ceiling) == (60, 55, 64)
+    assert offer_size(55, 55, 64, p) == 200 and offer_size(64, 55, 64, p) == 50
+    assert offer_size(60, 55, 64, p) == 116                    # 200 − 150 × 5/9
+    assert offer_size(54, 55, 64, p) == 200                    # pulled below the floor by the cross
+    assert offer_size(4, 4, 3, p) == 200                       # cheap contract: floor above ceiling
+    with pytest.raises(ValueError):
+        MMParams(min_size=300)
+
+
+def test_bid_offers_the_smaller_of_n_and_the_kelly_room():
+    slot = (T, 'no', BID)
+    prices, player_of = {slot: 55}, {T: 'a'}
+    big = _k(bankroll=1e6, fair={(T, 'no'): 0.70})
+    assert risk.size_bids(prices, {}, player_of, big, {slot: 200})[slot] == Quote(55, 200)          # N binds
+    assert risk.size_bids(prices, {T: -500.0}, player_of, big, {slot: 200})[slot] == Quote(55, 200)  # N is per order
+    small = _k(bankroll=1_000, fair={(T, 'no'): 0.70}, fraction=0.25)
+    cap = int(kelly.max_contracts(0.70, 55, 1_000, 0.25))
+    assert cap < 200
+    assert risk.size_bids(prices, {}, player_of, small, {slot: 200})[slot] == Quote(55, cap)        # Kelly binds
+    assert risk.size_bids(prices, {T: -100.0}, player_of, small, {slot: 200})[slot] == Quote(55, cap - 100)
+
+
+def test_kelly_ladder_shares_one_budget_and_counts_held_cost():
+    t3 = 'KXTITLEDTUESTOP-26NOV17T3-AAA'
+    fair = {(T, 'no'): 0.70, (t3, 'no'): 0.50}
+    budget = 0.5 * 1_000 * max(kelly.kelly_frac(0.70, 55), kelly.kelly_frac(0.50, 35))
+    prices = {(T, 'no', BID): 55, (t3, 'no', BID): 35}
+    player_of = {T: 'a', t3: 'a'}
+
+    out = risk.size_bids(prices, {}, player_of, _k(fair=fair, ladder=True))
+    resting = sum(q.price * q.size / 100 for q in out.values() if q)
+    assert resting <= budget and resting > budget - 2
+
+    # $50 already at risk on Player A's NO top-3 (at its average cost) comes off the budget.
+    out = risk.size_bids(prices, {t3: -100.0}, player_of, _k(fair=fair, cost={t3: 50.0}, ladder=True))
+    assert sum(q.price * q.size / 100 for q in out.values() if q) <= budget - 50
+    # Held cost beyond the budget: nothing more is offered on that side.
+    out = risk.size_bids(prices, {t3: -400.0}, player_of, _k(fair=fair, cost={t3: 200.0}, ladder=True))
+    assert all(q is None for q in out.values())
 
 
 # ── OMS ──────────────────────────────────────────────────────────────────────
@@ -169,10 +232,10 @@ def ack(o, a, **resp):
 
 def test_oms_create_amend_decrease_cancel():
     m, _ = oms()
-    slot = (T, 'yes', SCOUT)
+    slot = (T, 'yes', BID)
     m.set_target(slot, Quote(23, 140))
     [a] = m.next_actions()
-    assert a.kind == 'create' and a.order.coid.startswith('mms-')
+    assert a.kind == 'create' and a.order.coid.startswith('mmb-')
     assert m.next_actions() == []                         # one request in flight per slot
     ack(m, a)
     m.set_target(slot, Quote(24, 120))
@@ -192,13 +255,13 @@ def test_oms_create_amend_decrease_cancel():
 
 def test_oms_partly_filled_order_is_cancelled_then_recreated():
     m, _ = oms()
-    slot = (T, 'yes', ANCHOR)
+    slot = (T, 'yes', BID)
     m.set_target(slot, Quote(20, 200))
     [a] = m.next_actions()
     ack(m, a)
     ev = m.on_fill({'trade_id': 't1', 'client_order_id': a.order.coid, 'count_fp': '50',
                     'yes_price_dollars': '0.2000'})
-    assert ev.tier == ANCHOR and ev.remaining == 150 and not ev.fully_filled
+    assert ev.tier == BID and ev.remaining == 150 and not ev.fully_filled
     assert m.on_fill({'trade_id': 't1', 'client_order_id': a.order.coid, 'count_fp': '50'}) is None
     m.set_target(slot, Quote(19, 200))
     [c] = m.next_actions()
@@ -210,7 +273,7 @@ def test_oms_partly_filled_order_is_cancelled_then_recreated():
 
 def test_oms_full_fill_reports_wipe_and_late_fill_after_close():
     m, _ = oms()
-    slot = (T, 'no', ANCHOR)
+    slot = (T, 'no', BID)
     m.set_target(slot, Quote(55, 200))
     [a] = m.next_actions()
     ack(m, a)
@@ -224,7 +287,7 @@ def test_oms_full_fill_reports_wipe_and_late_fill_after_close():
 def test_token_bucket_throttles_and_keeps_reserve_for_cancels():
     m, clock = oms(cap=12, refill=10)
     for i in range(3):
-        m.set_target((f'{T}{i}', 'yes', ANCHOR), Quote(20, 10))
+        m.set_target((f'{T}{i}', 'yes', BID), Quote(20, 10))
     first = m.next_actions()
     assert len(first) == 0                                # 12 − 10 < reserve 4
     clock.t = 0.2                                         # bucket is capped at 12
@@ -236,7 +299,7 @@ def test_token_bucket_throttles_and_keeps_reserve_for_cancels():
 
 def test_oms_unknown_after_5xx_resolves_by_reconcile():
     m, _ = oms()
-    slot = (T, 'yes', ANCHOR)
+    slot = (T, 'yes', BID)
     m.set_target(slot, Quote(20, 200))
     [a] = m.next_actions()
     m.on_result(a, False, error='timeout', status=None)
@@ -269,13 +332,13 @@ def test_live_gateway_converts_no_bids_to_yes_frame_asks():
 
     c = C()
     m, _ = oms()
-    m.set_target((T, 'no', ANCHOR), Quote(55, 5))
+    m.set_target((T, 'no', BID), Quote(55, 5))
     [a] = m.next_actions()
     r = LiveGateway(c).execute(a, expiration_ts=123, group='g')
     assert r.ok and c.kw['book_side'] == 'ask' and c.kw['yes_price_c'] == 45
     body = C.order_body(**c.kw)
     assert body['post_only'] is True and body['expiration_time'] == 123 and body['side'] == 'ask'
-    assert body['client_order_id'].startswith('mma-') and body['order_group_id'] == 'g'
+    assert body['client_order_id'].startswith('mmb-') and body['order_group_id'] == 'g'
 
 
 def test_cancel_in_chunks_paces_and_retries_429():

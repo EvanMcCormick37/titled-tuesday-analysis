@@ -450,7 +450,7 @@ class Worker:
         from .mm import watchdog
         try:
             report = watchdog.check(self._client_factory(), MARKETS)
-            if any(v['cutoff'] or v['scouts'] for v in report.values()):
+            if any(v['cutoff'] or v['heartbeat'] for v in report.values()):
                 log.warning('market-maker watchdog acted: %s', report)
         except Exception:  # noqa: BLE001 — retried next pass
             log.exception('market-maker watchdog failed')

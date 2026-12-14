@@ -6,7 +6,7 @@ existing data is needed.
 
     mm_control           one row per market: paused flag + parameter overrides (JSON)
     mm_player_overrides  per (market, event, username): fallback factors, wipes, pull state
-    mm_alerts            anchor fills, fallbacks, pulls, holds, cutoff confirmations
+    mm_alerts            large bid fills, fallbacks, pulls, holds, cutoff confirmations
     mm_status            one row per market, rewritten by tt-mm every few seconds
     mm_fills             every fill on a market-maker order, tagged with its tier
 """

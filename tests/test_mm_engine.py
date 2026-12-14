@@ -21,7 +21,7 @@ from src.mm import fair_value, store, watchdog
 from src.mm.config import MMParams
 from src.mm.engine import Engine
 from src.mm.gateway import LiveGateway, ShadowGateway
-from src.mm.oms import ANCHOR, EXIT, SCOUT
+from src.mm.oms import BID, EXIT
 
 DATE, PREV, KDATE, MARKET = '2026-11-17', '2026-11-10', '26NOV17', 'titled_tuesday'
 WIN_A = f'KXTITLEDTUESDAY-{KDATE}-AAA'
@@ -68,6 +68,11 @@ class FakeKalshi:
 
     def get_positions(self):
         return pd.DataFrame()
+
+    balance_c = 100_000_000          # $1M: Kelly caps never bind unless a test lowers it
+
+    def get_balance(self):
+        return {'balance': self.balance_c, 'portfolio_value': 0}
 
     def create_order_group(self, limit):
         return 'og-1'
@@ -168,7 +173,7 @@ def test_fair_value_validation():
     assert fair_value.validate(df.iloc[:2], (1,))           # sums nowhere near 1
 
 
-def test_shadow_quotes_anchors_and_scouts(env):
+def test_shadow_quotes_one_bid_per_side(env):
     eng, client, gw, _ = make_engine()
     both_sides(eng)
     assert eng.markets[MARKET].fv is not None and eng.markets[MARKET].tickers == {WIN_A, WIN_B, TOP3_A}
@@ -177,10 +182,10 @@ def test_shadow_quotes_anchors_and_scouts(env):
         eng.handle(snap(t))
     cycle(eng)
     slots = live_slots(eng)
-    # Player A wins with fair 0.30: anchor 20¢, scout one above the 22¢ competitor.
-    assert slots[(WIN_A, 'yes', SCOUT)] == (23, 140) and slots[(WIN_A, 'yes', ANCHOR)] == (20, 60)
-    assert slots[(WIN_A, 'no', ANCHOR)][0] == 55
-    assert (WIN_B, 'yes', ANCHOR) not in slots                 # P(win) 0 → no YES bid
+    # Player A wins with fair 0.30: one above the 22¢ competitor. NO: the 40¢ competitor is below the 55¢ floor.
+    assert slots[(WIN_A, 'yes', BID)][0] == 23 and slots[(WIN_A, 'yes', BID)][1] > 0
+    assert slots[(WIN_A, 'no', BID)][0] == 55
+    assert (WIN_B, 'yes', BID) not in slots                 # P(win) 0 → no YES bid
     assert not client.created                                 # shadow sends nothing
     st = store.get_status(MARKET)
     assert st is None or st['mode'] == 'shadow'
@@ -194,7 +199,7 @@ def test_live_orders_carry_expiry_group_and_prefix(env):
     t_cut = TITLED_TUESDAY.start_ts(DATE) - 120 * 60
     assert client.created and all(b['expiration_time'] == t_cut for b in client.created)
     assert all(b['order_group_id'] == 'og-1' and b['post_only'] for b in client.created)
-    assert all(b['client_order_id'].startswith(('mma-', 'mms-', 'mmx-')) for b in client.created)
+    assert all(b['client_order_id'].startswith(('mmb-', 'mmx-')) for b in client.created)
 
 
 def test_startup_cancels_only_market_maker_leftovers(env):
@@ -210,7 +215,7 @@ def test_startup_cancels_only_market_maker_leftovers(env):
 
 
 def _wipe(eng, side='yes', ticker=WIN_A):
-    o = eng.oms.orders[(ticker, side, ANCHOR)]
+    o = eng.oms.orders[(ticker, side, BID)]
     eng.handle({'type': 'fill', 'sid': 9, 'msg': {
         'trade_id': f'tr-{o.coid}', 'client_order_id': o.coid, 'order_id': o.order_id,
         'market_ticker': ticker, 'count_fp': f'{o.remaining:.2f}',
@@ -223,7 +228,7 @@ def test_wipes_cut_the_whole_player_then_pull_and_repost(env):
     for t in (WIN_A, WIN_B, TOP3_A):
         eng.handle(snap(t))
     cycle(eng)
-    top3_before = live_slots(eng)[(TOP3_A, 'yes', ANCHOR)][0]
+    top3_before = live_slots(eng)[(TOP3_A, 'yes', BID)][0]
 
     _wipe(eng, 'yes', WIN_A)
     ovr = store.get_overrides(MARKET, DATE)['a']
@@ -231,8 +236,8 @@ def test_wipes_cut_the_whole_player_then_pull_and_repost(env):
     eng.poll_control(eng.markets[MARKET])
     cycle(eng)
     # The cut applies across the player's ladder, as a ratio: top-3 fair 0.50 → 0.335.
-    assert live_slots(eng)[(TOP3_A, 'yes', ANCHOR)][0] < top3_before
-    assert live_slots(eng)[(WIN_A, 'yes', ANCHOR)][0] == 13      # fair 0.201 / 1.5
+    assert live_slots(eng)[(TOP3_A, 'yes', BID)][0] < top3_before
+    assert live_slots(eng)[(WIN_A, 'yes', BID)][0] == 13      # fair 0.201 / 1.5
 
     _wipe(eng, 'yes', TOP3_A)
     assert store.get_overrides(MARKET, DATE)['a']['status'] == 'pulled'
@@ -240,22 +245,57 @@ def test_wipes_cut_the_whole_player_then_pull_and_repost(env):
     cycle(eng)
     assert not any(s[0] in (WIN_A, TOP3_A) for s in live_slots(eng))
     kinds = [a['kind'] for a in store.list_alerts(MARKET)]
-    assert 'player_pulled' in kinds and 'fallback' in kinds and kinds.count('anchor_fill') == 2
+    assert 'player_pulled' in kinds and 'fallback' in kinds and kinds.count('bid_fill') == 2
 
     store.repost_player(MARKET, DATE, 'a', markup=2.0)
     eng.poll_control(eng.markets[MARKET])
     cycle(eng)
-    assert live_slots(eng)[(WIN_A, 'yes', ANCHOR)][0] == 15      # max(0.30/2, 0.30 − 0.15)
+    assert live_slots(eng)[(WIN_A, 'yes', BID)][0] == 15      # max(0.30/2, 0.30 − 0.15)
 
 
 def test_small_fill_is_never_a_wipe(env):
-    eng, _, _, _ = make_engine()
-    both_sides(eng, wipe_min_qty=10, anchor_volume=5)
+    client = FakeKalshi()
+    client.balance_c = 2_000                    # $20 account: the Kelly-sized bid is under 10 contracts
+    eng, _, _, _ = make_engine(client)
+    both_sides(eng, wipe_min_qty=10)
     for t in (WIN_A, WIN_B, TOP3_A):
         eng.handle(snap(t))
     cycle(eng)
+    assert 1 <= live_slots(eng)[(WIN_A, 'yes', BID)][1] < 10
     _wipe(eng, 'yes', WIN_A)
     assert 'a' not in store.get_overrides(MARKET, DATE)
+
+
+def test_retired_params_in_storage_still_load(env):
+    store.set_params(MARKET, {'buffer_c': 3})
+    with db.get_conn() as conn:
+        conn.execute("UPDATE mm_control SET params = ? WHERE market = ?",
+                     ('{"buffer_c": 3, "anchor_volume": 200, "max_position": 50, "scouts_enabled": false}',
+                      MARKET))
+    assert store.params_for(MARKET).buffer_c == 3
+
+
+def test_bid_grows_only_past_the_resize_tolerance_and_shrinks_at_once(env):
+    client = FakeKalshi()
+    client.balance_c = 100_000
+    eng, _, _, _ = make_engine(client)
+    store.set_params(MARKET, {'kelly_ladder': False, 'kelly_fraction': 0.25})
+    eng.poll_control(eng.markets[MARKET])
+    for t in (WIN_A, WIN_B, TOP3_A):
+        eng.handle(snap(t))
+    cycle(eng)
+    size = live_slots(eng)[(WIN_A, 'no', BID)][1]
+
+    def rebalance(cents):
+        client.balance_c = cents
+        eng.refresh_bankroll()
+        eng.dirty.add(MARKET)
+        cycle(eng)
+        return live_slots(eng)[(WIN_A, 'no', BID)][1]
+
+    assert rebalance(105_000) == size                   # +5%: within the 10% tolerance, no churn
+    assert rebalance(120_000) > size * 1.1              # +20%: grows
+    assert rebalance(90_000) < size                     # shrinks at once
 
 
 def test_only_no_bids_by_default_and_sides_are_switchable(env):
@@ -266,14 +306,14 @@ def test_only_no_bids_by_default_and_sides_are_switchable(env):
     cycle(eng)
     slots = live_slots(eng)
     assert slots and all(s[1] == 'no' for s in slots)
-    assert slots[(WIN_A, 'no', ANCHOR)][0] == 55
+    assert slots[(WIN_A, 'no', BID)][0] == 55
     # Switched to YES only: the NO quotes come down and YES quotes go up.
     store.set_params(MARKET, {'quote_yes': True, 'quote_no': False})
     eng.poll_control(eng.markets[MARKET])
     cycle(eng)
     slots = live_slots(eng)
     assert slots and all(s[1] == 'yes' for s in slots)
-    assert slots[(WIN_A, 'yes', ANCHOR)] == (20, 60)
+    assert slots[(WIN_A, 'yes', BID)][0] == 23
 
 
 def test_exits_are_off_by_default(env):
@@ -299,7 +339,7 @@ def test_exits_rest_held_positions_at_fair_and_track_fills(env):
     assert slots[(WIN_A, 'no', EXIT)] == (70, 50)          # sell YES at 30¢
     assert slots[(TOP3_A, 'yes', EXIT)] == (50, 20)        # sell NO at 50¢
     assert (WIN_A, 'yes', EXIT) not in slots and (WIN_B, 'no', EXIT) not in slots
-    assert slots[(WIN_A, 'no', ANCHOR)][0] == 55            # the NO anchor still quotes
+    assert slots[(WIN_A, 'no', BID)][0] == 55               # the NO bid still quotes
     # A partial exit fill shrinks the order to the remaining position.
     o = eng.oms.orders[(WIN_A, 'no', EXIT)]
     eng.handle({'type': 'fill', 'msg': {'trade_id': 't1', 'order_id': o.order_id,
@@ -343,7 +383,7 @@ def test_cutoff_stops_quoting_and_cancels(env):
     assert store.list_alerts(MARKET)[0]['kind'] == 'cutoff'
 
 
-def test_seq_gap_marks_books_stale_and_drops_scouts(env):
+def test_seq_gap_marks_books_stale_and_bids_fall_back_to_floor(env):
     eng, _, _, _ = make_engine()
     both_sides(eng)
     eng.handle(snap(WIN_A, yes=[(22, 50)]))
@@ -351,7 +391,7 @@ def test_seq_gap_marks_books_stale_and_drops_scouts(env):
         'market_ticker': WIN_A, 'side': 'yes', 'price_dollars': '0.2100', 'delta_fp': '5.00'}})
     assert eng.books[WIN_A].stale
     cycle(eng)
-    assert (WIN_A, 'yes', SCOUT) not in live_slots(eng) and (WIN_A, 'yes', ANCHOR) in live_slots(eng)
+    assert live_slots(eng)[(WIN_A, 'yes', BID)][0] == 20          # floor, not one above 22¢
 
 
 # ── Watchdog and kill switch (tt-worker side) ────────────────────────────────
@@ -368,7 +408,7 @@ def test_watchdog_cancels_mm_orders_after_cutoff_only(env, monkeypatch):
     assert client.cancelled == ['mm']
 
 
-def test_watchdog_pulls_scouts_when_heartbeat_stale(env, monkeypatch):
+def test_watchdog_cancels_everything_when_heartbeat_stale(env, monkeypatch):
     client = FakeKalshi()
     client.open_orders = [{'order_id': 's', 'client_order_id': 'mms-1', 'ticker': WIN_A},
                           {'order_id': 'x', 'client_order_id': 'mmx-1', 'ticker': WIN_A},
@@ -378,7 +418,7 @@ def test_watchdog_pulls_scouts_when_heartbeat_stale(env, monkeypatch):
     with db.get_conn() as conn:
         conn.execute("UPDATE mm_status SET heartbeat_at = '2026-01-01T00:00:00.000+00:00'")
     watchdog.check(client, {MARKET: m}, now=BEFORE_CUTOFF)
-    assert client.cancelled == ['s', 'x']
+    assert client.cancelled == ['a', 's', 'x']
 
 
 def test_kill_switch_pauses_market_maker_and_live_mm_blocks_place_bids(env):
@@ -394,6 +434,62 @@ def test_kill_switch_pauses_market_maker_and_live_mm_blocks_place_bids(env):
 def test_params_validate_and_round_trip(env):
     store.set_params(MARKET, {'buffer_c': 3, 'wipe_ratio': 0.5})
     p = store.params_for(MARKET)
-    assert p.buffer_c == 3 and p.wipe_ratio == 0.5 and p.anchor_volume == MMParams().anchor_volume
+    assert p.buffer_c == 3 and p.wipe_ratio == 0.5 and p.kelly_fraction == MMParams().kelly_fraction
     with pytest.raises(ValueError):
         store.set_params(MARKET, {'buffer_c': 0})
+
+
+def test_kelly_curtails_offers_as_fills_build_a_position(env):
+    from src.mm.kelly import max_contracts
+    client = FakeKalshi()
+    client.balance_c = 100_000                                  # $1,000 account
+    eng, _, _, _ = make_engine(client)
+    store.set_params(MARKET, {'kelly_ladder': False, 'kelly_fraction': 0.25})
+    eng.poll_control(eng.markets[MARKET])
+    assert eng.bankroll == 1_000
+    for t in (WIN_A, WIN_B, TOP3_A):
+        eng.handle(snap(t))
+    cycle(eng)
+    # Player A NO to win: fair 0.70, empty book → bid at the 55¢ floor, sized by quarter Kelly.
+    cap = int(max_contracts(0.70, 55, 1_000, 0.25))
+    assert live_slots(eng)[(WIN_A, 'no', BID)] == (55, cap)
+
+    o = eng.oms.orders[(WIN_A, 'no', BID)]
+    eng.handle({'type': 'fill', 'sid': 9, 'msg': {
+        'trade_id': 'tr-k1', 'client_order_id': o.coid, 'order_id': o.order_id,
+        'market_ticker': WIN_A, 'count_fp': '100.00', 'yes_price_dollars': '0.4500'}})
+    assert eng.positions[WIN_A] == -100 and eng.cost[WIN_A] == pytest.approx(55.0)
+    cycle(eng)
+    assert live_slots(eng)[(WIN_A, 'no', BID)] == (55, cap - 100)   # held + offered = cap
+
+    eng.slow_tick()
+    assert store.get_status(MARKET)['state']['bankroll'] == 1_000
+
+
+def test_kelly_quotes_nothing_without_a_balance(env):
+    class NoBalance(FakeKalshi):
+        def get_balance(self):
+            raise RuntimeError('auth failed')
+    eng, _, _, _ = make_engine(NoBalance())
+    for t in (WIN_A, WIN_B, TOP3_A):
+        eng.handle(snap(t))
+    cycle(eng)
+    assert eng.bankroll is None and not live_slots(eng)
+
+
+def test_held_cost_tracks_fills_and_closes_at_average_cost(env):
+    from src.mm.oms import FillEvent
+    eng, _, _, _ = make_engine()
+
+    def fill(side, count, price):
+        ev = FillEvent(BID, WIN_A, side, price, count, 0, count, True, 'c', '')
+        eng._update_cost(ev)
+        eng.positions[WIN_A] += count if side == 'yes' else -count
+
+    fill('no', 10, 60)
+    fill('no', 10, 40)
+    assert eng.cost[WIN_A] == pytest.approx(10.0)              # 20 NO at 50¢ average
+    fill('yes', 5, 55)                                         # closes 5 NO at their average cost
+    assert eng.cost[WIN_A] == pytest.approx(7.5)
+    fill('yes', 25, 30)                                        # closes the other 15, opens 10 YES at 30¢
+    assert eng.positions[WIN_A] == 10 and eng.cost[WIN_A] == pytest.approx(3.0)

@@ -23,12 +23,12 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from .config import ANCHOR_PREFIX, EXIT_PREFIX, MM_PREFIXES, SCOUT_PREFIX
+from .config import BID_PREFIX, EXIT_PREFIX, MM_PREFIXES
 from .quoting import Quote
 
-ANCHOR, SCOUT, EXIT = 'anchor', 'scout', 'exit'
-TIERS = (ANCHOR, SCOUT, EXIT)
-_PREFIX = {ANCHOR: ANCHOR_PREFIX, SCOUT: SCOUT_PREFIX, EXIT: EXIT_PREFIX}
+BID, EXIT = 'bid', 'exit'
+TIERS = (BID, EXIT)
+_PREFIX = {BID: BID_PREFIX, EXIT: EXIT_PREFIX}
 Slot = tuple[str, str, str]          # (ticker, side, tier)
 
 # Order states
@@ -135,7 +135,7 @@ class OMS:
         self.last_action_at: dict[str, float] = {}  # ticker → monotonic, for fair share
         # Our account's other resting orders (place_bids, fade, manual): order_id →
         # (ticker, side, price, remaining). Counted as "own" in the ex-own book so
-        # the scout never outbids us.
+        # our bid never outbids us.
         self.external: dict[str, tuple[str, str, int, float]] = {}
         self.stats = {'creates': 0, 'amends': 0, 'decreases': 0, 'cancels': 0, 'rejects': 0,
                       'throttled': 0, 'http_429': 0}
@@ -194,14 +194,13 @@ class OMS:
             if target is None:
                 return None
             o = self._new_order(slot, target)
-            # Anchors and exits first: they are the base quotes; scouts follow.
-            return Action('create', o, target.price, target.size, priority=5 if slot[2] == SCOUT else 4)
+            return Action('create', o, target.price, target.size, priority=4)
         if target is None:
             return Action('cancel', live, priority=0)
         tsize = int(target.size)
         if target.price != live.price:
-            outbid = slot[2] == SCOUT and target.price > live.price
-            prio = 1 if outbid else (2 if slot[2] == SCOUT else 3)
+            outbid = slot[2] == BID and target.price > live.price
+            prio = 1 if outbid else (2 if slot[2] == BID else 3)
             if live.filled > 0:
                 return Action('cancel', live, priority=prio)   # recreate next pass
             return Action('amend', live, target.price, tsize, priority=prio)

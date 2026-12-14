@@ -9,25 +9,40 @@ Replaces resting `place_bids` with an event-driven quoter. One asyncio process q
 - **Kalshi keeps these markets open during the event.** The exchange never stops our quotes, which is why the cutoff has four layers.
 - **Rate limit, not cost, is the constraint.** Resting and cancelling are free; maker fees apply only on series listed with them (0.0175 · C · P · (1 − P), versus 0.07 for takers; `kalshi_core.kalshi_order_price`).
 
-## Quoting
+## Quoting: one bid per contract and side
 
-- **Sides quoted** (`quote_yes`, default **off**; `quote_no`, default **on**, per market): by default only NO bids rest, i.e. we only offer YES. Decided 2026-11-25: YES takers are mostly retail, while whoever sells YES (hits a YES bid) is more often a sharp or a bot, so YES bids get adversely selected. Switching a side off cancels its anchors and scouts on the next cycle. Exits are separate and follow `exits_enabled` alone.
-- Two tiers per contract and side (YES bid, NO bid), all prices integer cents in that side's frame. **Anchor** = the old place_bids price, `max(fair/markup, fair − max_discount)`. **Scout** = one cent above the best *competing* bid, capped at `fair − buffer_c` (default 2¢) and below the cross. Below 45¢ fair the anchor is fair / markup, so the ceiling only clears it above 3 × buffer: no scout on contracts at or below 6¢ fair. Scout size tapers linearly from AV at the anchor to 0 at fair; anchor size = AV − scout. Pure function: `quoting.quote_side`.
+- **Sides quoted** (`quote_yes`, default **off**; `quote_no`, default **on**, per market): by default only NO bids rest, i.e. we only offer YES. Decided 2026-11-25: YES takers are mostly retail, while whoever sells YES (hits a YES bid) is more often a sharp or a bot, so YES bids get adversely selected. Switching a side off cancels its bid on the next cycle. Exits are separate and follow `exits_enabled` alone.
+- **One resting bid** per contract and side (prefix `mmb-`), all prices integer cents in that side's frame. It replaced the anchor + scout pair on 2026-12-12 (`docs/decisions/2026-12-12-mm-single-bid.md`). Price (`quoting.bid_price`, pure):
+  - one cent above the best *competing* bid, capped at the **ceiling** `fair − buffer_c` (default 6¢; raised from 2¢ on 2026-12-12 to keep a wider edge). With the floor at fair / 1.5 below 45¢ fair, the ceiling only clears the floor above 18¢ fair: cheaper contracts rest at the floor;
+  - never below the **floor** `max(fair/markup, fair − max_discount)` (the old place_bids price), so a thin or empty book still shows a real price; on an empty book, a stale book, or with `follow_book` off (or `MM_SCOUTS=0`) the bid rests at the floor. On cheap contracts where the floor is above the ceiling, the floor wins;
+  - always one tick inside the cross (post_only), and within `min_price_c`..`max_price_c`.
+- **Size** = min(N, Kelly room) (`risk.size_bids`). **N** (`quoting.offer_size`) scales linearly with the bid price, from `max_size` (default 200) at the floor down to `min_size` (default 50) at the ceiling, so we offer most where the edge is widest and least near fair, where sharps and bots trade (decided 2026-12-12, `docs/decisions/2026-12-12-mm-offer-scaling.md`). A bid at or below the floor, or on a contract whose floor is above its ceiling, gets `max_size`. N limits each order, not the position: a filled bid is topped back up to N while the Kelly room allows. There is no position or notional limit.
+- The ex-own book subtracts **all** of the account's resting orders (MM, place_bids, fade, manual), so the bid never outbids us.
+- **Repricing:** a move up to beat a competitor applies at once; other book-driven moves must persist `min_dwell_ms`. A fair-value change (wipe, new model run, repost) reprices at once. At the same price the bid shrinks at once (a fill, a lower bankroll) but grows only past `resize_tolerance` (default 10%), so balance drift doesn't churn orders. The price-war governor (more than `war_max_reprices`/min) rests at the ceiling for `war_cooloff_s`, silently.
 - **Exit layer** (`exits_enabled`, default **off**): when switched on, rests a sell of every position at fair value (a long YES is offered as a NO bid at 100 − fair), `client_order_id` prefix `mmx-`. Turned off on 2026-11-25: selling at fair gets adversely selected (the holdings that sell are the underpriced ones, the overpriced ones stay) and gives up edge, which the risk reduction no longer justifies. Switching it off cancels resting `mmx-` orders on the next cycle.
-- The ex-own book subtracts **all** of the account's resting orders (MM, place_bids, fade, manual), so the scout never outbids us.
-- The price-war governor rests at the buffer edge silently (no alert).
 - Quoting is active only when the market is unpaused, not held (a model run that fails hard validation holds the market and raises a `model_invalid` alert), fair values are loaded, and the time is before the cutoff (minus 5 s).
+
+## Kelly sizing (`kelly.py`, applied by `risk.size_bids`)
+
+Caps held + offered contracts, on top of N, so a burst of takers can't fill us past a fraction of the Kelly stake (`kelly_fraction`, default 0.5; `kelly_ladder`, default on). Reasoning: `docs/decisions/2026-12-12-mm-kelly-sizing.md`.
+
+- **Bankroll** = Kalshi account value (`/portfolio/balance`: cash + `portfolio_value`), fetched at startup and every 30 s in live and shadow mode. Unknown (never fetched) means a bankroll of 0: **nothing is quoted**; a failed refresh keeps the last value.
+- **Per contract and side:** Kelly room = k · B · (q − c) / (c (1 − c)) − contracts held on that side, q the side's fair value after fallback factors, c the bid price plus the maker fee. Holding the opposite side adds room (the bid closes it first). The cap falls as the price climbs toward fair. This is the exact single-bet Kelly optimum; the average cost of what is already held does not enter it.
+- **Per player and side (`kelly_ladder`):** a player's Winner/Top-N contracts share the budget of the best of them, max k · B · f*. Money at risk = cost of held contracts (Kalshi's `market_exposure`, i.e. the average cost, kept current between 60 s position refreshes by `Engine._update_cost`) + resting notional; bid sizes scale down to fit.
+- Nothing limits exposure across different players except each one's own Kelly budget (NO bets across players diversify: only N can finish top N). The order group (`order_group_limit` contracts per 15 s) remains as Kalshi's circuit breaker on fills.
+- Exits skip sizing. Status reports `bankroll` and `held_cost`; each quote-sheet side has `offer_n` (N) and `kelly_cap` (contracts to hold at the bid price, before the ladder budget).
+- Retired parameters (`anchor_volume`, `scouts_enabled`, `min_scout`, `max_position`, `max_player_notional`, `max_event_notional`, `kelly_enabled`) are dropped when stored overrides load (`config.RETIRED_PARAMS`).
 
 ## Fair value and fallbacks
 
 - Fair value: `latest_model_predictions` (`p_participate × P_top{N}_given_play`), used only when the prior event's `pipeline_runs` row is `completed` and no recompute is running; validated as a unit (`fair_value.validate`). A new version reprices everything and clears fallback factors.
-- Anchor wipe (an anchor fully filled, at least `wipe_min_qty`): the player's fair value on that side is multiplied by `1 − wipe_ratio` across **all** their markets (`mm_player_overrides`). `max_wipes` wipes pull the player until **Repost** on the Market maker page (optionally with a per-player markup). New model runs clear factors, not pulls.
+- Wipe (a bid fully filled, order size at least `wipe_min_qty`): the player's fair value on that side is multiplied by `1 − wipe_ratio` across **all** their markets (`mm_player_overrides`). `max_wipes` wipes pull the player until **Repost** on the Market maker page (optionally with a per-player floor markup). New model runs clear factors, not pulls. Fills of at least `wipe_min_qty` raise a `bid_fill` alert; every fill is recorded in `mm_fills`.
 
 ## Orders, cutoff and failure handling
 
-- Orders: `post_only`, `client_order_id` prefixed `mma-`/`mms-`/`mmx-` (the MM, its startup cancel and the watchdog only touch those), expiration = cutoff (`cutoff_minutes_before_start`, default 120), one order group per market. Price changes amend only if never filled, else cancel + recreate (amend count semantics after fills are ambiguous). Amending price loses queue position; decreasing keeps it.
-- Cutoff in four layers: order expiry, strategy clock, tt-mm cancel-all + verify, tt-worker watchdog (+1 min). Watchdog also cancels scouts if tt-mm's heartbeat is >20 s old.
-- **Stale books:** a WebSocket drop or an `orderbook_delta` seq gap marks every book stale. Scouts come down (they're priced off a book we can't see) and anchors stay (priced off fair value alone). A gap triggers `get_snapshot`; a drop reconnects with backoff and resubscribes.
+- Orders: `post_only`, `client_order_id` prefixed `mmb-`/`mmx-` (the MM, its startup cancel and the watchdog only touch those, plus the retired `mma-`/`mms-` so leftovers get cancelled), expiration = cutoff (`cutoff_minutes_before_start`, default 120), one order group per market. Price changes amend only if never filled, else cancel + recreate (amend count semantics after fills are ambiguous). Amending price loses queue position; decreasing keeps it.
+- Cutoff in four layers: order expiry, strategy clock, tt-mm cancel-all + verify, tt-worker watchdog (+1 min). If tt-mm's heartbeat is >20 s old the watchdog cancels **every** MM order on the event: bids are sized against positions only tt-mm tracks.
+- **Stale books:** a WebSocket drop or an `orderbook_delta` seq gap marks every book stale. Bids fall back to the floor (priced off fair value alone). A gap triggers `get_snapshot`; a drop reconnects with backoff and resubscribes.
 
 ## Control, storage, API
 
@@ -39,6 +54,6 @@ Replaces resting `place_bids` with an event-driven quoter. One asyncio process q
 
 ## Modules and tests
 
-- `config` (`MMParams`, order-id prefixes), `book` (WS books + ex-own view), `quoting` (pure pricing/sizing), `fair_value`, `risk` (position/player/event limits), `oms` (target diffing, token bucket, order states), `gateway` (`LiveGateway` / `ShadowGateway`), `engine` (the asyncio process), `watchdog` (run by tt-worker), `store` (`mm_*` tables), `journal`.
+- `config` (`MMParams`, order-id prefixes, retired params), `book` (WS books + ex-own view), `quoting` (pure bid pricing), `fair_value`, `kelly` (Kelly caps), `risk` (`size_bids`: Kelly sizing per contract and ladder), `oms` (target diffing, token bucket, order states), `gateway` (`LiveGateway` / `ShadowGateway`), `engine` (the asyncio process), `watchdog` (run by tt-worker), `store` (`mm_*` tables), `journal`.
 - **kalshi-core has generalised copies** of `book`, `oms`, `gateway` and the fee maths (`kalshi_core.Book`, `OMS`, `LiveGateway`, `cancel_in_chunks`…). This package still uses its own. When you fix a bug in one, check the other.
-- Tests: `tests/test_mm_core.py` (quoting, book, risk, OMS) and `tests/test_mm_engine.py` (engine with a fake gateway).
+- Tests: `tests/test_mm_core.py` (pricing, book, Kelly sizing, OMS) and `tests/test_mm_engine.py` (engine with a fake gateway).

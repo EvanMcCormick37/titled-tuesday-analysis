@@ -2,8 +2,8 @@
 
     WS msg → seq check → Book.apply → mark market dirty
     quote tick (every 50 ms, dirty markets only):
-        quote_side per (ticker, side) → risk.check → dwell/price-war filter → OMS targets
-        exit_quote per held position (sell at fair; skips risk.check, it only reduces risk)
+        bid_price + offer_size (N) per (ticker, side) → risk.size_bids (min(N, Kelly)) → dwell/price-war/resize filter → OMS targets
+        exit_quote per held position (sell at fair; skips sizing, it only reduces risk)
     exec tick (every 20 ms): OMS.next_actions → gateway (threads) → OMS.on_result
     slow tick (every 1 s): control + params, cutoff, status, model runs, discovery,
         reconciliation, positions
@@ -33,8 +33,9 @@ from .book import SIDES, Book
 from .config import MMParams, is_mm_order
 from .gateway import cancel_in_chunks
 from .journal import Journal
-from .oms import ANCHOR, EXIT, OMS, SCOUT, Action, FillEvent, Slot, TokenBucket
-from .quoting import Quote, exit_quote, quote_side, side_fair
+from .kelly import KellyInputs, max_contracts
+from .oms import BID, EXIT, OMS, Action, FillEvent, Slot, TokenBucket
+from .quoting import Quote, bid_price, exit_quote, offer_size, side_fair
 
 log = logging.getLogger(__name__)
 
@@ -82,7 +83,7 @@ class Engine:
         gateway: Any,
         *,
         ws_factory: Callable[[], Any] | None = None,
-        scouts: bool = True,
+        follow_book: bool = True,
         journal: Journal | None = None,
         wall: Callable[[], float] = time.time,
         mono: Callable[[], float] = time.monotonic,
@@ -92,7 +93,7 @@ class Engine:
         self.client = client
         self.gateway = gateway
         self.live = bool(getattr(gateway, 'real', False))
-        self.scouts = scouts
+        self.follow_book = follow_book
         self.ws_factory = ws_factory
         self.journal = journal or Journal(enabled=False)
         self.wall, self.mono = wall, mono
@@ -103,6 +104,8 @@ class Engine:
         self.contracts: dict[str, Contract] = {}
         self.books: dict[str, Book] = {}
         self.positions: dict[str, float] = defaultdict(float)
+        self.cost: dict[str, float] = {}          # ticker → $ paid for what is held (Kalshi's average cost)
+        self.bankroll: float | None = None        # account value: cash + positions (Kelly caps)
         self.dirty: set[str] = set()              # market slugs needing a quote pass
         self.ws_connected = False
         self._ws = None
@@ -110,6 +113,8 @@ class Engine:
         self._seq: dict[int, int] = {}
         self._subscribed: set[str] = set()
         self._dwell: dict[Slot, tuple[Quote | None, float]] = {}
+        self._slot_fair: dict[Slot, float] = {}
+        self._fair_moved: set[Slot] = set()       # fair value changed: reprice without dwell
         self._reprices: dict[tuple[str, str], deque] = defaultdict(deque)
         self._war_until: dict[tuple[str, str], float] = {}
         self._sem = asyncio.Semaphore(exec_concurrency)
@@ -270,7 +275,7 @@ class Engine:
             except Exception as e:  # noqa: BLE001 — any WS failure means reconnect
                 log.warning('websocket dropped: %s', e)
             self.ws_connected, self._ws = False, None
-            self.mark_all_stale()                 # scouts come down; anchors stay
+            self.mark_all_stale()                 # bids fall back to the floor price
             await asyncio.sleep(backoff * (0.5 + (time.time() % 1)))
             backoff = min(backoff * 2, 30)
 
@@ -330,6 +335,7 @@ class Engine:
     def on_fill(self, ev: FillEvent) -> None:
         c = self.contracts.get(ev.ticker)
         ms = self._market_of(ev.ticker)
+        self._update_cost(ev)
         self.positions[ev.ticker] += ev.count if ev.side == 'yes' else -ev.count
         if ms is None or c is None:
             return
@@ -341,21 +347,36 @@ class Engine:
                 'username': c.username, 'client_order_id': ev.coid})
         except Exception:  # noqa: BLE001
             log.exception('could not record fill')
-        if ev.tier != ANCHOR:
+        if ev.tier != BID:
             return
-        self._alert(ms, 'anchor_fill',
-                    f'{c.subtitle} top-{c.n} anchor {ev.side.upper()} filled {ev.count:g} @ {ev.price}¢ '
-                    f'| remaining {ev.remaining:g}/{ev.order_size:g} | pos {self.positions[ev.ticker]:g}',
-                    username=c.username, ticker=ev.ticker,
-                    data={'side': ev.side, 'price': ev.price, 'count': ev.count, 'remaining': ev.remaining})
+        if ev.count >= ms.params.wipe_min_qty:         # small fills are recorded without an alert
+            self._alert(ms, 'bid_fill',
+                        f'{c.subtitle} top-{c.n} {ev.side.upper()} bid filled {ev.count:g} @ {ev.price}¢ '
+                        f'| remaining {ev.remaining:g}/{ev.order_size:g} | pos {self.positions[ev.ticker]:g}',
+                        username=c.username, ticker=ev.ticker,
+                        data={'side': ev.side, 'price': ev.price, 'count': ev.count, 'remaining': ev.remaining})
         order = self.oms.closed.get(ev.coid) or self.oms.by_coid.get(ev.coid)
         if ev.fully_filled and ev.order_size >= ms.params.wipe_min_qty and order is not None \
                 and not order.wipe_reported:
             order.wipe_reported = True
             self.apply_wipe(ms, c, ev.side)
 
+    def _update_cost(self, ev: FillEvent) -> None:
+        """Keep the held cost current between position refreshes: a fill on the held
+        side adds its price; one on the other side closes contracts at their average cost."""
+        pos = self.positions.get(ev.ticker, 0.0)
+        held = abs(pos)
+        cost = self.cost.get(ev.ticker, 0.0)
+        if held < 1e-9 or (pos > 0) == (ev.side == 'yes'):
+            self.cost[ev.ticker] = cost + ev.count * ev.price / 100
+            return
+        closed = min(ev.count, held)
+        cost *= (held - closed) / held
+        opened = ev.count - closed
+        self.cost[ev.ticker] = opened * ev.price / 100 if opened > 1e-9 else cost
+
     def apply_wipe(self, ms: MarketState, c: Contract, side: str) -> None:
-        """An anchor was fully taken: cut the player's fair value by a ratio across
+        """A bid was fully taken: cut the player's fair value by a ratio across
         every one of their markets, or pull the player after `max_wipes`."""
         p = ms.params
         key = self._player_key(c)
@@ -374,13 +395,13 @@ class Engine:
                               status=status, yes_factor=yes_f, no_factor=no_f, wipes=wipes)
         if status == 'pulled':
             self._alert(ms, 'player_pulled',
-                        f'{c.subtitle}: {wipes} anchor wipes — pulled from all markets. '
+                        f'{c.subtitle}: {wipes} wipes — pulled from all markets. '
                         'Repost from the Market maker page.', level='warning',
                         username=key, ticker=c.ticker, data={'wipes': wipes, 'side': side})
         else:
             cut = round(p.wipe_ratio * 100)
             self._alert(ms, 'fallback',
-                        f'{c.subtitle}: {side.upper()} anchor wiped on top-{c.n}; {side.upper()} fair value '
+                        f'{c.subtitle}: {side.upper()} bid wiped on top-{c.n}; {side.upper()} fair value '
                         f'cut {cut}% across all of their markets (wipe {wipes}/{p.max_wipes})',
                         level='warning', username=key, ticker=c.ticker,
                         data={'side': side, 'yes_factor': yes_f, 'no_factor': no_f, 'wipes': wipes})
@@ -394,9 +415,12 @@ class Engine:
     # ── Quoting ──────────────────────────────────────────────────────────────
 
     def _market_targets(self, ms: MarketState) -> dict[Slot, Quote | None]:
-        targets: dict[Slot, Quote | None] = {}
+        prices: dict[Slot, int | None] = {}
         exits: dict[Slot, Quote | None] = {}
         quotes: dict[str, dict] = {}
+        fairs: dict[tuple[str, str], float] = {}
+        offer: dict[Slot, int] = {}               # N per bid, before the Kelly cap
+        bankroll = self.bankroll or 0.0      # unknown balance: bankroll 0, nothing is offered
         active = (not ms.paused and not ms.held and ms.fv is not None
                   and self._quoting_window_open(ms))
         p = ms.params
@@ -409,45 +433,67 @@ class Engine:
             row = {'player': c.subtitle, 'username': c.username, 'n': c.n, 'fair_yes': fair_yes,
                    'status': ovr.get('status', 'active'), 'stale': book.stale}
             for side in SIDES:
-                a_slot, s_slot, e_slot = (ticker, side, ANCHOR), (ticker, side, SCOUT), (ticker, side, EXIT)
-                targets[a_slot] = targets[s_slot] = exits[e_slot] = None
+                b_slot, e_slot = (ticker, side, BID), (ticker, side, EXIT)
+                prices[b_slot] = exits[e_slot] = None
                 if not active or fair_yes is None or ovr.get('status') == 'pulled':
                     continue
                 fair = side_fair(fair_yes, side, float(ovr.get('yes_factor') or 1.0),
                                  float(ovr.get('no_factor') or 1.0))
+                fairs[(ticker, side)] = fair
+                prev = self._slot_fair.get(b_slot)
+                if prev is not None and abs(prev - fair) > 1e-9:
+                    self._fair_moved.add(b_slot)
+                self._slot_fair[b_slot] = fair
                 if p.exits_enabled:
                     exits[e_slot] = exit_quote(book, side, fair, self.positions.get(ticker, 0.0), p)
                 if not (p.quote_yes if side == 'yes' else p.quote_no):
-                    continue           # side switched off: its anchor/scout come down
+                    continue           # side switched off: its bid comes down
                 war = self._war_until.get((ticker, side), 0) > now
-                sq = quote_side(book, side, fair, self.oms.own_levels(ticker, side), p,
-                                markup=ovr.get('markup_override'), war_mode=war, scouts=self.scouts)
-                targets[a_slot], targets[s_slot] = sq.anchor, sq.scout
-                row[side] = {'fair': round(fair, 4), 'note': sq.note, 'war': war,
-                             'best_ex_own': book.best_bid_ex_own(side, self.oms.own_levels(ticker, side))}
+                own = self.oms.own_levels(ticker, side)
+                bp = bid_price(book, side, fair, own, p, markup=ovr.get('markup_override'),
+                               war_mode=war, follow=self.follow_book)
+                prices[b_slot] = bp.price
+                row[side] = {'fair': round(fair, 4), 'note': bp.note, 'war': war,
+                             'best_ex_own': book.best_bid_ex_own(side, own)}
+                if bp.price is not None:
+                    offer[b_slot] = offer_size(bp.price, bp.floor, bp.ceiling, p)
+                    row[side]['offer_n'] = offer[b_slot]
+                    # Most contracts to hold on this side at the bid price (before the ladder budget).
+                    row[side]['kelly_cap'] = int(max_contracts(fair, bp.price, bankroll, p.kelly_fraction))
             quotes[ticker] = row
         player_of = {t: self._player_key(self.contracts[t]) for t in ms.tickers}
-        checked = risk.check(targets, self.positions, player_of, p)
+        kelly = KellyInputs(bankroll, p.kelly_fraction, fairs, self.cost, p.kelly_ladder)
+        checked = risk.size_bids(prices, self.positions, player_of, kelly, offer)
         checked.update(exits)          # exits only shrink positions: no limit applies
         for ticker, row in quotes.items():
             for side in SIDES:
                 if side in row:
-                    row[side]['anchor'] = _q(checked.get((ticker, side, ANCHOR)))
-                    row[side]['scout'] = _q(checked.get((ticker, side, SCOUT)))
+                    row[side]['bid'] = _q(checked.get((ticker, side, BID)))
                     row[side]['exit'] = _q(checked.get((ticker, side, EXIT)))
         self.last_quotes.update(quotes)
         return checked
 
     def _apply_target(self, slot: Slot, q: Quote | None, p: MMParams) -> None:
-        """Dwell and price-war filter for scouts; anchors and exits apply at once."""
+        """Dwell, price-war and resize filter for bids; exits apply at once.
+
+        At the same price a bid shrinks at once (a fill or a smaller cap) but grows
+        only by more than `resize_tolerance`, so balance drift doesn't churn orders.
+        """
         now = self.mono()
         current = self.oms.targets.get(slot)
         if q == current:
             self._dwell.pop(slot, None)
             return
         ticker, side, tier = slot
+        if tier == BID and q is not None and current is not None and q.price == current.price:
+            self._dwell.pop(slot, None)
+            if current.size < q.size <= current.size * (1 + p.resize_tolerance):
+                return
+            self.oms.set_target(slot, q)
+            return
         live = self.oms.orders.get(slot)
-        immediate = (tier != SCOUT or q is None or current is None
+        immediate = (tier != BID or q is None or current is None
+                     or slot in self._fair_moved                            # wipe / new model run
                      or (live is not None and q.price > live.price))        # outbid: move now
         if not immediate:
             pending = self._dwell.get(slot)
@@ -457,13 +503,13 @@ class Engine:
             if now - pending[1] < p.min_dwell_ms / 1000:
                 return
         self._dwell.pop(slot, None)
-        if tier == SCOUT and q is not None and current is not None and q.price != current.price:
+        if tier == BID and q is not None and current is not None and q.price != current.price:
             hist = self._reprices[(ticker, side)]
             hist.append(now)
             while hist and now - hist[0] > 60:
                 hist.popleft()
             if len(hist) > p.war_max_reprices and self._war_until.get((ticker, side), 0) <= now:
-                # Price war: rest at the buffer edge for the cool-off (no alert; too noisy).
+                # Price war: rest at the ceiling for the cool-off (no alert; too noisy).
                 self._war_until[(ticker, side)] = now + p.war_cooloff_s
         self.oms.set_target(slot, q)
 
@@ -477,6 +523,7 @@ class Engine:
                 continue
             for slot, q in self._market_targets(ms).items():
                 self._apply_target(slot, q, ms.params)
+        self._fair_moved.clear()
 
     # ── Execution ────────────────────────────────────────────────────────────
 
@@ -602,10 +649,24 @@ class Engine:
         if df is None or df.empty or 'ticker' not in df.columns:
             return
         col = 'position_fp' if 'position_fp' in df.columns else 'position'
+        exp = next((c for c in ('market_exposure_dollars', 'market_exposure') if c in df.columns), None)
         tickers = set(self.all_tickers())
         for _, r in df.iterrows():
             if r['ticker'] in tickers:
                 self.positions[r['ticker']] = float(r[col])
+                if exp is not None and r[exp] is not None:
+                    # Kalshi's cost of the held contracts (average cost × count), without fees.
+                    cost = float(r[exp])
+                    self.cost[r['ticker']] = cost if exp.endswith('_dollars') else cost / 100
+
+    def refresh_bankroll(self) -> None:
+        """Account value (cash + positions at Kalshi's marks): the Kelly bankroll."""
+        b = self.client.get_balance() if hasattr(self.client, 'get_balance') \
+            else self.client._get('/portfolio/balance', auth=True)
+        cash = _dollars(b, 'balance')
+        if cash is None:
+            raise ValueError(f'no balance in {b}')
+        self.bankroll = cash + (_dollars(b, 'portfolio_value') or 0.0)
 
     def status_payload(self, ms: MarketState) -> dict:
         orders = [o for o in list(self.oms.orders.values()) if o.ticker in ms.tickers]
@@ -615,7 +676,7 @@ class Engine:
                                for o in orders if o.ticker == t]}
                   for t in sorted(ms.tickers)}
         return {
-            'live': self.live, 'scouts': self.scouts and ms.params.scouts_enabled,
+            'live': self.live, 'follow_book': self.follow_book and ms.params.follow_book,
             'event_date': ms.event_date,
             't_cut': datetime.fromtimestamp(ms.t_cut, timezone.utc).isoformat() if ms.t_cut else None,
             'window_open': self._quoting_window_open(ms), 'cutoff_done': ms.cutoff_done,
@@ -624,10 +685,12 @@ class Engine:
             'ws_connected': self.ws_connected,
             'stale_books': sum(1 for t in ms.tickers if self.books[t].stale),
             'markets': len(ms.tickers), 'unmatched': ms.unmatched, 'skipped': ms.skipped[:50],
-            'orders': {'anchor': sum(1 for o in orders if o.tier == ANCHOR),
-                       'scout': sum(1 for o in orders if o.tier == SCOUT),
+            'orders': {'bid': sum(1 for o in orders if o.tier == BID),
                        'exit': sum(1 for o in orders if o.tier == EXIT)},
             'resting_notional': round(sum(o.price * o.remaining / 100 for o in orders), 2),
+            'bankroll': round(self.bankroll, 2) if self.bankroll is not None else None,
+            'held_cost': round(sum(self.cost.get(t, 0.0) for t in ms.tickers
+                                   if abs(self.positions.get(t, 0.0)) > 1e-9), 2),
             'tokens': round(self.oms.bucket.available(), 1), 'oms': dict(self.oms.stats),
             'params': ms.params.model_dump(),
             'quotes': quotes,
@@ -656,6 +719,14 @@ class Engine:
                 self.refresh_positions()
         except Exception:  # noqa: BLE001
             log.exception('positions refresh failed')
+        try:
+            if self._due('bankroll', 30):
+                before = self.bankroll
+                self.refresh_bankroll()
+                if before is None or abs(self.bankroll - before) >= 0.01:
+                    self.dirty.update(self.markets)
+        except Exception:  # noqa: BLE001 — keeps the last known value; none at all quotes nothing
+            log.exception('balance refresh failed')
         self.journal.flush()
 
     # ── Lifecycle ────────────────────────────────────────────────────────────
@@ -674,6 +745,11 @@ class Engine:
                 log.exception('[%s] startup load failed', ms.spec.slug)
             self._last[f'event:{ms.spec.slug}'] = self._last[f'fv:{ms.spec.slug}'] = \
                 self._last[f'disc:{ms.spec.slug}'] = self.mono()
+        try:
+            self.refresh_bankroll()
+            self._last['bankroll'] = self.mono()
+        except Exception:  # noqa: BLE001 — retried every 30 s by the slow tick
+            log.exception('startup balance fetch failed; Kelly caps quote nothing until it succeeds')
         if not self.live:
             return
         orders = self.client.get_open_orders()
@@ -778,12 +854,21 @@ def _ovr_key(overrides: dict[str, dict]) -> dict:
             for k, v in overrides.items()}
 
 
+def _dollars(b: dict, key: str) -> float | None:
+    """`key_dollars` if Kalshi sent it, else `key` in cents."""
+    if b.get(f'{key}_dollars') is not None:
+        return float(b[f'{key}_dollars'])
+    if b.get(key) is not None:
+        return float(b[key]) / 100
+    return None
+
+
 def _q(q: Quote | None) -> dict | None:
     return None if q is None else {'price': q.price, 'size': q.size}
 
 
 def from_env_flags() -> tuple[bool, bool]:
-    """(live, scouts) from MM_LIVE / MM_SCOUTS."""
+    """(live, follow_book) from MM_LIVE / MM_SCOUTS (0: bids rest at the floor, never follow the book)."""
     live = os.environ.get('MM_LIVE', '0') == '1'
-    scouts = os.environ.get('MM_SCOUTS', '1') == '1'
-    return live, scouts
+    follow_book = os.environ.get('MM_SCOUTS', '1') == '1'
+    return live, follow_book
