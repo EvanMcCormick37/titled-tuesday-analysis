@@ -56,11 +56,15 @@ class Book:
         lv = self.levels[side]
         return max(lv) if lv else None
 
-    def best_bid_ex_own(self, side: str, own: dict[int, float]) -> int | None:
-        """Best bid on `side` once our own resting size is removed level by level."""
+    def best_bid_ex_own(self, side: str, own: dict[int, float], min_qty: float = 0) -> int | None:
+        """Best bid on `side` once our own resting size is removed level by level.
+
+        With `min_qty`, a level counts only if others rest at least that many
+        contracts there, so small orders above it are skipped."""
         best = None
+        need = max(min_qty - 1e-9, 1e-9)
         for price, qty in self.levels[side].items():
-            if qty - own.get(price, 0.0) > 1e-9 and (best is None or price > best):
+            if qty - own.get(price, 0.0) > need and (best is None or price > best):
                 best = price
         return best
 

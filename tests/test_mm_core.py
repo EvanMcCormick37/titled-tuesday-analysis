@@ -11,7 +11,8 @@ from src.mm.oms import BID, EXIT, OMS, RESTING, UNKNOWN, TokenBucket
 from src.mm.quoting import Quote, bid_price, exit_quote, offer_size, side_fair
 
 T = 'KXTITLEDTUESDAY-26NOV17-AAA'
-P = MMParams(buffer_c=2)          # markup 1.5, max_discount 15; buffer pinned at 2 (default 6)
+# markup 1.5, max_discount 15; buffer pinned at 2 (default 6); follow every competing order
+P = MMParams(buffer_c=2, min_follow_size=1)
 
 
 def book(yes=(), no=()):
@@ -55,7 +56,7 @@ def test_bid_improves_one_tick():
 def test_bid_rests_at_ceiling_when_competitor_is_inside_buffer():
     r = bp(book(yes=[(29, 50)]))
     assert r.price == 28 and 'inside buffer' in r.note
-    assert bp(book(yes=[(29, 50)]), p=MMParams(buffer_c=1)).price == 29
+    assert bp(book(yes=[(29, 50)]), p=MMParams(buffer_c=1, min_follow_size=1)).price == 29
 
 
 def test_bid_never_goes_below_the_floor():
@@ -83,6 +84,31 @@ def test_bid_never_crosses_the_book():
 def test_no_side_is_symmetric():
     # fair YES 0.30 → fair NO 0.70 → floor max(46.7, 55) = 55¢, ceiling 68¢.
     assert bp(book(no=[(60, 10)]), side='no', fair=side_fair(0.30, 'no')).price == 61
+
+
+def test_book_min_qty_skips_small_levels():
+    b = book(yes=[(27, 3), (25, 40), (20, 100)])
+    assert b.best_bid_ex_own('yes', {}, 40) == 25          # exactly the minimum counts
+    assert b.best_bid_ex_own('yes', {}, 41) == 20
+    assert b.best_bid_ex_own('yes', {25: 10}, 40) == 20    # our own size doesn't count toward it
+    assert b.best_bid_ex_own('yes', {}, 101) is None
+
+
+def test_bid_ignores_competitors_smaller_than_size_at_ceiling():
+    # Default: follow levels of min_size (50) or more. fair 0.30 → floor 20¢, ceiling 28¢ (buffer 2).
+    p = MMParams(buffer_c=2)
+    assert p.follow_min_qty == 50
+    r = bp(book(yes=[(26, 5), (22, 80)]), p=p)
+    assert r.price == 23 and 'ignoring smaller bids up to 26¢' in r.note
+    # A tiny order inside the buffer can't push us to the ceiling.
+    assert bp(book(yes=[(29, 1), (21, 50)]), p=p).price == 22
+    # Only small orders: rest at the floor.
+    r = bp(book(yes=[(24, 10)]), p=p)
+    assert r.price == 20 and '50+' in r.note
+    # Tracks the size at ceiling unless set; 1 follows everything.
+    assert MMParams(min_size=30).follow_min_qty == 30
+    assert MMParams(min_follow_size=10).follow_min_qty == 10
+    assert bp(book(yes=[(24, 10)]), p=MMParams(buffer_c=2, min_follow_size=1)).price == 25
 
 
 def test_war_mode_rests_at_ceiling_and_stale_book_falls_back_to_floor():
@@ -177,7 +203,7 @@ def test_offer_scales_from_max_at_floor_to_min_at_ceiling():
     p = MMParams()                                   # 200 at the floor, 50 at the ceiling, buffer 6
     assert (p.max_size, p.min_size, p.buffer_c) == (200, 50, 6)
     # NO fair 0.70: floor 55¢, ceiling 64¢.
-    r = bid_price(book(no=[(59, 10)]), 'no', 0.70, {}, p)
+    r = bid_price(book(no=[(59, 60)]), 'no', 0.70, {}, p)
     assert (r.price, r.floor, r.ceiling) == (60, 55, 64)
     assert offer_size(55, 55, 64, p) == 200 and offer_size(64, 55, 64, p) == 50
     assert offer_size(60, 55, 64, p) == 116                    # 200 − 150 × 5/9

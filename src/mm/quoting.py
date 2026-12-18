@@ -8,7 +8,8 @@ One resting bid per (ticker, side):
 
     floor   = max(fair / markup, fair − max_discount)       (the old place_bids price)
     ceiling = fair − buffer
-    price   = one tick above the best *competing* bid, capped at the ceiling,
+    price   = one tick above the best *competing* bid (a level where others rest at
+              least `min_follow_size` contracts; 0 = the size at ceiling), capped at the ceiling,
               never below the floor; the floor itself on an empty or stale book
 
 and always one tick inside the cross (post_only).
@@ -116,13 +117,17 @@ def bid_price(
     elif war_mode:
         price, note = ceiling, 'price war: resting at ceiling'
     else:
-        best = book.best_bid_ex_own(side, own)
+        best = book.best_bid_ex_own(side, own, p.follow_min_qty)
+        top = book.best_bid_ex_own(side, own)
         if best is None:
-            note = 'floor (no competing bid)'
+            note = ('floor (no competing bid)' if top is None
+                    else f'floor (no competing bid of {p.follow_min_qty}+)')
         elif best + 1 <= ceiling:
             price, note = best + 1, f'improve {best}¢'
         else:
             price, note = ceiling, f'competitor {best}¢ inside buffer'
+        if top is not None and best != top:
+            note += f'; ignoring smaller bids up to {top}¢'
     if price < floor:
         price, note = floor, f'{note}; held at floor'
 

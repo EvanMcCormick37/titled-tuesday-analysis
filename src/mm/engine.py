@@ -454,7 +454,7 @@ class Engine:
                                war_mode=war, follow=self.follow_book)
                 prices[b_slot] = bp.price
                 row[side] = {'fair': round(fair, 4), 'note': bp.note, 'war': war,
-                             'best_ex_own': book.best_bid_ex_own(side, own)}
+                             'best_ex_own': book.best_bid_ex_own(side, own, p.follow_min_qty)}
                 if bp.price is not None:
                     offer[b_slot] = offer_size(bp.price, bp.floor, bp.ceiling, p)
                     row[side]['offer_n'] = offer[b_slot]

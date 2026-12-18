@@ -53,6 +53,11 @@ class MMParams(BaseModel):
                                       'below it, and rests there on an empty or stale book')
     max_discount: float = Field(15, ge=0, le=50, title='Floor max discount (¢)',
                                 description='The floor is never more than this many cents below fair')
+    min_follow_size: int = Field(0, ge=0, le=10_000, title='Min size to follow',
+                                 description='Only outbid a price level where others rest at least this '
+                                             'many contracts; smaller orders above it are ignored, so tiny '
+                                             'orders cannot start a price war or push the bid toward fair. '
+                                             '0 = the size at ceiling; 1 = follow every order')
     min_dwell_ms: int = Field(200, ge=0, le=5_000, title='Min dwell (ms)',
                               description='A move must persist this long before repricing, unless outbid')
     war_max_reprices: int = Field(8, ge=1, le=100, title='Price-war reprices/min',
@@ -78,6 +83,11 @@ class MMParams(BaseModel):
                                     description='A resting bid grows only when its Kelly size is this much '
                                                 'larger (0.1 = 10%), so balance drift does not churn orders. '
                                                 'It always shrinks at once')
+
+    @property
+    def follow_min_qty(self) -> int:
+        """Smallest competing level the bid follows (`min_follow_size`, 0 = `min_size`)."""
+        return self.min_follow_size or self.min_size
 
     # ── Exit layer: resting sells of what we hold, at fair value ─────────────
     exits_enabled: bool = Field(False, title='Exit orders enabled',

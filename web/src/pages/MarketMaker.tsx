@@ -45,7 +45,7 @@ function SideCell({ s }: { s?: SideRow }) {
   return (
     <td title={s.note}>
       <div>{s.bid ? <strong>{cents(s.bid)}</strong> : <span className="muted">no bid</span>}</div>
-      <small className="muted">N {s.offer_n ?? '—'} · Kelly cap {s.kelly_cap ?? '—'} · best other {s.best_ex_own ?? '—'}¢{s.war ? ' · war' : ''}</small>
+      <small className="muted">N {s.offer_n ?? '—'} · Kelly cap {s.kelly_cap ?? '—'} · best followed {s.best_ex_own ?? '—'}¢{s.war ? ' · war' : ''}</small>
       {s.exit && <div><small>exit (sell at fair) {cents(s.exit)}</small></div>}
     </td>
   );
